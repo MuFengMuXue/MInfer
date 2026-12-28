@@ -137,12 +137,12 @@ __global__ __launch_bounds__(256, 1) void choose_parallel(
 
 // The first four waves scan the 256 buckets in descending order. After
 // each pass rank is relative to the winning bucket, including ties.
-template <unsigned Waves>
-__device__ __forceinline__ void radix_step(uint32_t (&hist)[Waves][256], unsigned shift,
-                                           unsigned mask, unsigned &rank, unsigned &prefix,
-                                           unsigned &known) {
+template <bool TrackCount = false, unsigned Waves>
+__device__ __forceinline__ unsigned radix_step(uint32_t (&hist)[Waves][256], unsigned shift,
+                                               unsigned mask, unsigned &rank, unsigned &prefix,
+                                               unsigned &known) {
     __shared__ uint32_t wtotal[4];
-    __shared__ uint32_t digit, above;
+    __shared__ uint32_t digit, above, matches;
     const unsigned tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
     const unsigned bin = 255u - tid;
     unsigned count = 0, scan = 0;
@@ -170,6 +170,8 @@ __device__ __forceinline__ void radix_step(uint32_t (&hist)[Waves][256], unsigne
             scan += wtotal[w];
         if (bin <= mask && scan >= rank && scan - count < rank) {
             digit = bin;
+            if constexpr (TrackCount)
+                matches = count;
             above = scan - count;
         }
     }
@@ -177,6 +179,7 @@ __device__ __forceinline__ void radix_step(uint32_t (&hist)[Waves][256], unsigne
     prefix |= digit << shift;
     rank -= above;
     known |= mask << shift;
+    return TrackCount ? matches : 0;
 }
 
 // Four-pass 8-bit radix selection for the same 31-bit nonnegative score order.
@@ -300,6 +303,8 @@ __global__ __launch_bounds__(1024, 1) void choose_registers(
     }
     __shared__ uint32_t hist[waves][256];
     // Valid scores have sign bit zero. Reject padding in the prefix test.
+    constexpr bool mask_only = !EmitIds && !Stream;
+    unsigned matches = 0;
     unsigned prefix = 0, known = 0x80000000u, rank = limit;
 #pragma unroll 1
     for (unsigned pass = 0; pass < 4; ++pass) {
@@ -323,7 +328,13 @@ __global__ __launch_bounds__(1024, 1) void choose_registers(
             }
         }
         __syncthreads();
-        radix_step(hist, shift, mask, rank, prefix, known);
+        matches = radix_step<mask_only>(hist, shift, mask, rank, prefix, known);
+        // The prefix is the lower bound of the winning bucket. Once the
+        // entire bucket fits, no lower bits can change the mask.
+        if constexpr (mask_only) {
+            if (rank == matches)
+                break;
+        }
     }
 
     if constexpr (EmitIds) {
@@ -385,6 +396,19 @@ __global__ __launch_bounds__(1024, 1) void choose_registers(
             tied >>= 1;
         }
         return;
+    }
+
+    if constexpr (mask_only) {
+        // When every cutoff tie fits, waves can write independently.
+        if (rank == matches) {
+#pragma unroll
+            for (unsigned i = 0; i < Keys; ++i) {
+                const unsigned p = start + lane + 64 * i;
+                if (p < end)
+                    keep[p] = keys[i] >= prefix;
+            }
+            return;
+        }
     }
 
     // rank now counts exactly how many equal keys to keep.

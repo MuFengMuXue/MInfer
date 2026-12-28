@@ -290,7 +290,7 @@ class Service {
         }
         if (widths.empty())
             widths = "none";
-        minfer::cli::log_info(
+        minfer::cli::log_debug(
             "Serve window  #running: {}, #prefill: {}, #decoding: {}, #queued: {}, #batch: {}, "
             "#done: {}, #cancelled: {}, #failed: {}, #prompt-reused: {}, #prompt-recomputed: {}, "
             "#tg-tps: {:.1f}, #decode-tps: {:.1f}, #no-token: {}, #max-prefill-block-ms: {:.1f}",
@@ -314,7 +314,7 @@ class Service {
             const double i95 = percentile(window_intervals_ms_, 0.95);
             const double imax = window_intervals_ms_.empty()
                                     ? 0.0 : *std::ranges::max_element(window_intervals_ms_);
-            minfer::cli::log_info(
+            minfer::cli::log_debug(
                 "Serve latency #queue-p50: {:.1f}, #ttft-p50: {:.1f}, #ttft-p95: {:.1f}, "
                 "#ttft-max: {:.1f}, #interval-p50: {:.1f}, #interval-p95: {:.1f}, "
                 "#interval-max: {:.1f}, #complete-max: {:.1f}",

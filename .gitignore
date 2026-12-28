@@ -1,0 +1,8 @@
+/build/
+/build-*/
+/output/
+/.rocprofv3/
+__pycache__/
+*.gguf
+.env
+.env.local

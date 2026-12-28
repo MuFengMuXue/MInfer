@@ -1,0 +1,379 @@
+#pragma once
+
+#include "kernels/gdn/common.hip.hpp"
+
+namespace minfer::gdn {
+namespace {
+// Normalize once per key head, shared by every value column and its sibling heads.
+__global__ void prepare_scan(Shape s, Weights w, const float *conv, const float *ba,
+                             float *qk, float *gates, unsigned channels) {
+    const unsigned token = blockIdx.x / s.keys, key = blockIdx.x % s.keys;
+    const unsigned stride = s.keys * width;
+    const unsigned src = token * channels + key * width;
+    const unsigned dst = 2 * token * stride + key * width;
+    prepare(conv + src, qk + dst, s.epsilon);
+    prepare(conv + src + stride, qk + dst + stride, s.epsilon);
+    const unsigned repeat = s.values / s.keys;
+    for (unsigned j = threadIdx.x; j < repeat; j += lanes) {
+        const unsigned h = key + j * s.keys;
+        const unsigned i = 2 * token * s.values + h;
+        const float alpha = ba[i + s.values] + w.bias[h];
+        const float softplus = alpha > 20.f ? alpha : log1pf(expf(alpha));
+        gates[i] = sigmoid(ba[i]);
+        gates[i + s.values] = expf(w.a[h] * softplus);
+    }
+}
+
+// Each lane pair keeps identical state. The low lane computes the current
+// output while the high lane predicts the next token in the same row order.
+constexpr unsigned dual_columns = lanes / 2;
+__global__ __launch_bounds__(lanes, 1)
+void update_dual(Shape s, const float *qk, float *matrix, const float *gates, const float *conv,
+                 float *core, unsigned tokens, unsigned channels) {
+    static_assert(width == 2 * lanes);
+    constexpr unsigned blocks_per_head = width / dual_columns;
+    const unsigned lane = threadIdx.x, h = blockIdx.x / blocks_per_head;
+    const unsigned t = (blockIdx.x % blocks_per_head) * dual_columns + lane % dual_columns;
+    const bool predict = lane >= dual_columns;
+    const unsigned key = (h % s.keys) * width, stride = s.keys * width;
+    __shared__ float panel[3][width]; // Two alternating K rows and the current Q.
+    float *column = matrix + h * width * width + t;
+    float state[width];
+#pragma unroll
+    for (unsigned i = 0; i < width; ++i)
+        state[i] = column[i * width];
+
+    auto load = [&](unsigned row, float *dst) {
+        const unsigned offset = row * stride + key + lane;
+        dst[lane] = qk[offset];
+        dst[lane + lanes] = qk[offset + lanes];
+    };
+    // Reconstruct the first prediction from the incoming state at every chunk.
+    load(1, panel[0]);
+    __syncthreads();
+    float prediction = 0;
+    float decay = gates[s.values + h];
+#pragma unroll
+    for (unsigned i = 0; i < width; ++i) {
+        if (i % 16 == 0)
+            __builtin_amdgcn_sched_barrier(0);
+        prediction = fmaf(state[i] * decay, panel[0][i], prediction);
+    }
+
+    for (unsigned j = 0; j < tokens; ++j) {
+        // Discard the last prediction without reading beyond this chunk.
+        const unsigned next = min(j + 1, tokens - 1), cur = j & 1;
+        load(2 * j, panel[2]);
+        load(2 * next + 1, panel[1 - cur]);
+        const float next_decay = gates[(2 * next + 1) * s.values + h];
+        const float factor = predict ? next_decay : 1.f;
+        const float v = conv[j * channels + 2 * stride + h * width + t];
+        const float delta = gates[2 * j * s.values + h] * (v - prediction);
+        __syncthreads();
+
+        float sum = 0;
+        const float *coeff = panel[predict ? 1 - cur : 2];
+#pragma unroll
+        for (unsigned i = 0; i < width; ++i) {
+            if (i % 16 == 0)
+                __builtin_amdgcn_sched_barrier(0);
+            // Round K * delta first. Tie the FMA destination to the old
+            // state register to avoid spilling the 128 loop-carried values.
+            const float kd = panel[cur][i] * delta;
+            asm("v_fma_f32 %0, %0, %1, %2" : "+v"(state[i]) : "v"(decay), "v"(kd));
+            sum = fmaf(state[i] * factor, coeff[i], sum);
+        }
+        prediction = __shfl(sum, lane % dual_columns + dual_columns, lanes);
+        if (!predict)
+            core[(j * s.values + h) * width + t] = sum * rsqrtf(float(width));
+        decay = next_decay;
+        __syncthreads();
+    }
+    if (!predict) {
+#pragma unroll
+        for (unsigned i = 0; i < width; ++i)
+            column[i * width] = state[i];
+    }
+}
+
+template <unsigned Parts> struct ScanRow {
+    static constexpr unsigned rows = width / Parts;
+    static constexpr unsigned columns = lanes / Parts;
+    float4 q[rows / 4], k[rows / 4];
+    float beta, decay, value;
+
+    __device__ __forceinline__ void load(Shape s, const float *qk, const float *gates,
+                                         const float *conv, unsigned channels, unsigned token,
+                                         unsigned h, unsigned col, unsigned first) {
+        const unsigned stride = s.keys * width;
+        const unsigned offset = token * 2 * stride + (h % s.keys) * width + first;
+#pragma unroll
+        for (unsigned i = 0; i < rows / 4; ++i) {
+            q[i] = reinterpret_cast<const float4 *>(qk + offset)[i];
+            k[i] = reinterpret_cast<const float4 *>(qk + offset + stride)[i];
+        }
+        const unsigned g = token * 2 * s.values + h;
+        beta = gates[g];
+        decay = gates[g + s.values];
+        // col already spans all value heads in this token.
+        value = conv[token * channels + 2 * stride + col];
+    }
+
+    __device__ __forceinline__ float sum(float x) const {
+#pragma unroll
+        for (unsigned mask = columns; mask < lanes; mask *= 2)
+            x += __shfl_xor(x, mask, lanes);
+        return x;
+    }
+
+    __device__ __forceinline__ float advance(float (&state)[rows]) const {
+        float pred = 0;
+#pragma unroll
+        for (unsigned i = 0; i < rows / 4; ++i) {
+            pred = fmaf(state[4 * i] * decay, k[i].x, pred);
+            pred = fmaf(state[4 * i + 1] * decay, k[i].y, pred);
+            pred = fmaf(state[4 * i + 2] * decay, k[i].z, pred);
+            pred = fmaf(state[4 * i + 3] * decay, k[i].w, pred);
+        }
+        const float delta = beta * (value - sum(pred));
+        float result = 0;
+#pragma unroll
+        for (unsigned i = 0; i < rows / 4; ++i) {
+            float *v = state + 4 * i;
+            v[0] = fmaf(v[0], decay, k[i].x * delta);
+            v[1] = fmaf(v[1], decay, k[i].y * delta);
+            v[2] = fmaf(v[2], decay, k[i].z * delta);
+            v[3] = fmaf(v[3], decay, k[i].w * delta);
+            result = fmaf(q[i].x, v[0], result);
+            result = fmaf(q[i].y, v[1], result);
+            result = fmaf(q[i].z, v[2], result);
+            result = fmaf(q[i].w, v[3], result);
+        }
+        return sum(result) * rsqrtf(float(width));
+    }
+
+};
+
+// A wave divides each column into Parts contiguous bands. Only the two dot
+// products cross lanes. Keep the same reduction tree across batch boundaries.
+template <unsigned Parts>
+__global__ __launch_bounds__(lanes, 1) void scan_columns(
+    Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
+    float *core, unsigned tokens, unsigned channels) {
+    using Row = ScanRow<Parts>;
+    const unsigned band = threadIdx.x / Row::columns;
+    const unsigned first = band * Row::rows;
+    const unsigned col = blockIdx.x * Row::columns + threadIdx.x % Row::columns;
+    const unsigned h = col / width;
+    float *base = matrix + (h * width + first) * width + col % width;
+    float state[Row::rows];
+#pragma unroll
+    for (unsigned i = 0; i < Row::rows; ++i)
+        state[i] = base[i * width];
+
+    Row a, b;
+    a.load(s, qk, gates, conv, channels, 0, h, col, first);
+    unsigned t = 0;
+    for (; t + 1 < tokens; t += 2) {
+        b.load(s, qk, gates, conv, channels, t + 1, h, col, first);
+        const float x = a.advance(state);
+        if (t + 2 < tokens)
+            a.load(s, qk, gates, conv, channels, t + 2, h, col, first);
+        const float y = b.advance(state);
+        if (!band) {
+            core[t * s.values * width + col] = x;
+            core[(t + 1) * s.values * width + col] = y;
+        }
+    }
+    if (t < tokens) {
+        const float x = a.advance(state);
+        if (!band)
+            core[t * s.values * width + col] = x;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Row::rows; ++i)
+        base[i * width] = state[i];
+}
+
+#if defined(__HIP_DEVICE_COMPILE__)
+template <int CTRL, int BANKS>
+__device__ __forceinline__ int gdn_dpp(int old, int v) {
+    return __builtin_amdgcn_update_dpp(old, v, CTRL, 0xF, BANKS, false);
+}
+template <int OFF>
+__device__ __forceinline__ float gdn_xor(float x) {
+    const int v = __float_as_int(x);
+    if constexpr (OFF == 4)
+        return __int_as_float(gdn_dpp<0x114, 0xA>(gdn_dpp<0x104, 0x5>(v, v), v));
+    else if constexpr (OFF == 2)
+        return __int_as_float(gdn_dpp<0x4E, 0xF>(v, v));
+    else
+        return __int_as_float(gdn_dpp<0xB1, 0xF>(v, v));
+}
+template <unsigned N>
+__device__ __forceinline__ float gdn_pairwise_sum(float (&p)[N]) {
+#pragma unroll
+    for (unsigned len = N / 2; len >= 1; len /= 2) {
+#pragma unroll
+        for (unsigned i = 0; i < len; ++i)
+            p[i] = p[2 * i] + p[2 * i + 1];
+    }
+    return p[0];
+}
+__device__ __forceinline__ float gdn_group_sum8(float x) {
+    x += gdn_xor<1>(x);
+    x += gdn_xor<2>(x);
+    x += gdn_xor<4>(x);
+    return x;
+}
+#endif
+
+// Reference-style column-thread scan: 8 lanes per column, 8 columns per
+// block, Q/K/V staged 8 tokens at a time, DPP group reductions and the
+// previous token's output reduction overlapped with the current token.
+template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8>
+__global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
+    Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
+    float *core, unsigned tokens, unsigned channels) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    static_assert(Parts == LPC && LPC == 8 && (COLS == 8 || COLS == 16 || COLS == 32));
+    constexpr unsigned TT = 8;
+    constexpr unsigned B = width / LPC / 2; // 8 row pairs per lane half
+    constexpr unsigned B4 = B / 4;
+    constexpr unsigned HI4 = width / 8;
+    const unsigned tid = threadIdx.x;
+    const unsigned sub = tid % LPC;
+    const unsigned col_local = tid / LPC;
+    const unsigned block_col = blockIdx.x * COLS;
+    const unsigned col = block_col + col_local;
+    const unsigned h = col / width;
+    const unsigned col_w = col % width;
+    const unsigned key = (h % s.keys) * width;
+    const unsigned qk_stride = s.keys * width;
+
+    __shared__ float4 sk[TT][width / 4];
+    __shared__ float4 sq[TT][width / 4];
+    __shared__ float sv[TT][COLS];
+    __shared__ float sbeta[TT], sdecay[TT];
+
+    float state[2 * B];
+#pragma unroll
+    for (unsigned j = 0; j < B; ++j) {
+        state[j] = matrix[(h * width + sub * B + j) * width + col_w];
+        state[B + j] = matrix[(h * width + width / 2 + sub * B + j) * width + col_w];
+    }
+    const float scale = rsqrtf(float(width));
+
+    auto lds_index = [](unsigned i4) {
+        const unsigned half = i4 / HI4;
+        const unsigned r = i4 % HI4;
+        const unsigned ssub = r / B4;
+        const unsigned j = r % B4;
+        return (half * B4 + j) * LPC + ssub;
+    };
+
+    float attn_lane = 0.f;
+    for (unsigned t0 = 0; t0 < tokens; t0 += TT) {
+        const unsigned nt = min(TT, tokens - t0);
+        if (t0)
+            __syncthreads();
+        const float *qsrc = qk + size_t(t0) * 2 * qk_stride + key;
+        for (unsigned idx = tid; idx < nt * (width / 4); idx += COLS * LPC) {
+            const unsigned tt = idx / (width / 4);
+            const unsigned i4 = idx % (width / 4);
+            const float *row = qsrc + size_t(tt) * 2 * qk_stride;
+            const unsigned li = lds_index(i4);
+            sq[tt][li] = *reinterpret_cast<const float4 *>(row + 4 * i4);
+            sk[tt][li] = *reinterpret_cast<const float4 *>(row + qk_stride + 4 * i4);
+        }
+        for (unsigned idx = tid; idx < nt * COLS; idx += COLS * LPC) {
+            const unsigned tt = idx / COLS;
+            const unsigned c = idx % COLS;
+            sv[tt][c] = conv[size_t(t0 + tt) * channels + 2 * qk_stride + block_col + c];
+        }
+        if (tid < nt) {
+            const unsigned g = (t0 + tid) * 2 * s.values + h;
+            sbeta[tid] = gates[g];
+            sdecay[tid] = gates[g + s.values];
+        }
+        __syncthreads();
+        for (unsigned tt = 0; tt < nt; ++tt) {
+            const unsigned t = t0 + tt;
+            const float attn = gdn_group_sum8(attn_lane);
+            if (t && sub == 0)
+                core[size_t(t - 1) * s.values * width + col] = attn * scale;
+            const float decay = sdecay[tt];
+            const float beta = sbeta[tt];
+            const float value = sv[tt][col_local];
+            float p[B];
+#pragma unroll
+            for (unsigned j = 0; j < B4; ++j) {
+                const float4 klo = sk[tt][j * LPC + sub];
+                const float4 khi = sk[tt][(B4 + j) * LPC + sub];
+                p[4 * j + 0] = __fmul_rn(state[4 * j + 0], klo.x);
+                p[4 * j + 1] = __fmul_rn(state[4 * j + 1], klo.y);
+                p[4 * j + 2] = __fmul_rn(state[4 * j + 2], klo.z);
+                p[4 * j + 3] = __fmul_rn(state[4 * j + 3], klo.w);
+                p[4 * j + 0] = __fmaf_rn(state[B + 4 * j + 0], khi.x, p[4 * j + 0]);
+                p[4 * j + 1] = __fmaf_rn(state[B + 4 * j + 1], khi.y, p[4 * j + 1]);
+                p[4 * j + 2] = __fmaf_rn(state[B + 4 * j + 2], khi.z, p[4 * j + 2]);
+                p[4 * j + 3] = __fmaf_rn(state[B + 4 * j + 3], khi.w, p[4 * j + 3]);
+            }
+            const float kv = gdn_group_sum8(gdn_pairwise_sum(p));
+            const float dm = __fmaf_rn(-decay, kv, value);
+            const float delta = __fmul_rn(dm, beta);
+            float a[B];
+#pragma unroll
+            for (unsigned j = 0; j < B4; ++j) {
+                const float4 klo = sk[tt][j * LPC + sub];
+                const float4 khi = sk[tt][(B4 + j) * LPC + sub];
+                const float4 qlo = sq[tt][j * LPC + sub];
+                const float4 qhi = sq[tt][(B4 + j) * LPC + sub];
+                const float g0 = __fmul_rn(decay, state[4 * j + 0]);
+                const float g1 = __fmul_rn(decay, state[4 * j + 1]);
+                const float g2 = __fmul_rn(decay, state[4 * j + 2]);
+                const float g3 = __fmul_rn(decay, state[4 * j + 3]);
+                const float g4 = __fmul_rn(decay, state[B + 4 * j + 0]);
+                const float g5 = __fmul_rn(decay, state[B + 4 * j + 1]);
+                const float g6 = __fmul_rn(decay, state[B + 4 * j + 2]);
+                const float g7 = __fmul_rn(decay, state[B + 4 * j + 3]);
+                const float s0 = __fmaf_rn(klo.x, delta, g0);
+                const float s1 = __fmaf_rn(klo.y, delta, g1);
+                const float s2 = __fmaf_rn(klo.z, delta, g2);
+                const float s3 = __fmaf_rn(klo.w, delta, g3);
+                const float s4 = __fmaf_rn(khi.x, delta, g4);
+                const float s5 = __fmaf_rn(khi.y, delta, g5);
+                const float s6 = __fmaf_rn(khi.z, delta, g6);
+                const float s7 = __fmaf_rn(khi.w, delta, g7);
+                state[4 * j + 0] = s0;
+                state[4 * j + 1] = s1;
+                state[4 * j + 2] = s2;
+                state[4 * j + 3] = s3;
+                state[B + 4 * j + 0] = s4;
+                state[B + 4 * j + 1] = s5;
+                state[B + 4 * j + 2] = s6;
+                state[B + 4 * j + 3] = s7;
+                a[4 * j + 0] = __fmul_rn(s0, qlo.x);
+                a[4 * j + 1] = __fmul_rn(s1, qlo.y);
+                a[4 * j + 2] = __fmul_rn(s2, qlo.z);
+                a[4 * j + 3] = __fmul_rn(s3, qlo.w);
+                a[4 * j + 0] = __fmaf_rn(s4, qhi.x, a[4 * j + 0]);
+                a[4 * j + 1] = __fmaf_rn(s5, qhi.y, a[4 * j + 1]);
+                a[4 * j + 2] = __fmaf_rn(s6, qhi.z, a[4 * j + 2]);
+                a[4 * j + 3] = __fmaf_rn(s7, qhi.w, a[4 * j + 3]);
+            }
+            attn_lane = gdn_pairwise_sum(a);
+        }
+    }
+    const float attn = gdn_group_sum8(attn_lane);
+    if (sub == 0)
+        core[size_t(tokens - 1) * s.values * width + col] = attn * scale;
+#pragma unroll
+    for (unsigned j = 0; j < B; ++j) {
+        matrix[(h * width + sub * B + j) * width + col_w] = state[j];
+        matrix[(h * width + width / 2 + sub * B + j) * width + col_w] = state[B + j];
+    }
+#endif
+}
+} // namespace
+} // namespace minfer::gdn

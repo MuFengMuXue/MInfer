@@ -1,0 +1,20 @@
+# Keep this test independent of the actual hardware on the build host.
+set(ENV{ROCR_VISIBLE_DEVICES} "-1")
+set(ENV{HIP_VISIBLE_DEVICES} "-1")
+function(check_exit code pattern)
+    execute_process(COMMAND "${PROGRAM}" ${ARGN}
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 15)
+    if(NOT "${rc}" STREQUAL "${code}" OR NOT "${out}${err}" MATCHES "${pattern}")
+        message(FATAL_ERROR "${ARGN} returned ${rc}: ${out}${err}")
+    endif()
+endfunction()
+
+check_exit(0 "minfer doctor" doctor --help)
+check_exit(2 "\\[ERROR\\].*unknown link" doctor --link invalid)
+check_exit(2 "\\[ERROR\\].*invalid integer" doctor --rounds 10junk)
+check_exit(2 "\\[ERROR\\].*rounds must" doctor --rounds 0)
+check_exit(2 "\\[ERROR\\].*timeout-ms must" doctor --timeout-ms 0)
+check_exit(2 "\\[ERROR\\].*missing value" doctor --link)
+foreach(mode IN ITEMS auto p2p host)
+    check_exit(1 "\\[ERROR\\].*TP2 requires HIP 0 and HIP 1, visible devices: 0" doctor --link ${mode})
+endforeach()

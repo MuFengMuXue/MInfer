@@ -1,0 +1,316 @@
+#include "runtime/device.hpp"
+#include "kernels/gemm/matmul.hpp"
+#include "kernels/gemm/tile.hip.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+
+namespace {
+using namespace minfer;
+using namespace minfer::quant;
+
+// Inputs have exactly representable block scales. Include zero blocks and
+// non-integer values to exercise activation quantization and rounding.
+struct Sample {
+    QuantLayout l;
+    unsigned tokens;
+    std::vector<char> raw, packed;
+    std::vector<float> x, scales;
+    std::vector<int8_t> bytes;
+
+    Sample(Type type, unsigned rows, unsigned k, unsigned n, RowPolicy policy)
+        : l(layout(type, k, rows, policy)), tokens(n), raw(rows * k / 32 * format(type).bytes),
+          packed(l.allocation_bytes), x(n * k), scales(n * k / 32), bytes(n * k) {
+        const auto f = format(type);
+        Planes dst{{packed.data(), l.scale_offset},
+                   {packed.data() + l.scale_offset, rows * l.scale_stride}};
+        unsigned seed = 17;
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto width = k / 32 * f.bytes;
+            char *row = raw.data() + r * width;
+            for (unsigned b = 0; b < k / 32; ++b) {
+                char *block = row + b * f.bytes;
+                const uint16_t d = (r + b) % 3 == 0 ? 0xb800 : 0x3400;
+                std::memcpy(block, &d, 2);
+                for (unsigned j = 2; j < f.bytes; ++j) {
+                    seed = 1664525 * seed + 1013904223;
+                    block[j] = char(seed >> 24);
+                }
+            }
+            repack(f, {row, width}, dst);
+            finish_row(l, dst);
+        }
+        for (unsigned i = 0; i < n * k; ++i) {
+            const auto b = i / 32;
+            scales[b] = b % 13 == 1 ? 0.0f : (b % 2 ? 0.5f : 1.0f);
+            const float value = i % 32 == 0 ? -127.0f : int((i * 19) % 29) - 14.25f;
+            x[i] = value * scales[b];
+            bytes[i] = scales[b] == 0 ? 0 : int8_t(std::round(value));
+        }
+    }
+
+    // Direct interpretation of the original GGUF row, independent of the tile and dot code.
+    float reference(unsigned row, unsigned col) const {
+        constexpr int lut[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        const auto f = format(l.type);
+        double sum = 0;
+        for (unsigned b = 0; b < l.k / 32; ++b) {
+            const auto *p = raw.data() + (row * l.k / 32 + b) * f.bytes;
+            const auto scale = uint8_t(p[1]) == 0xb8 ? -0.5 : 0.25;
+            const auto index = col * l.k / 32 + b;
+            int dot = 0;
+            for (unsigned j = 0; j < 32; ++j) {
+                const int w = l.type == Type::q8 ? int8_t(p[2 + j])
+                                                 : lut[(uint8_t(p[2 + j % 16]) >> (4 * (j / 16))) & 15];
+                dot += w * bytes[index * 32 + j];
+            }
+            sum += scale * scales[index] * dot;
+        }
+        return float(sum);
+    }
+
+    void verify(const std::vector<float> &output) const {
+        // Bound reference cost on long benchmark shapes, always check the final element.
+        const size_t step = std::max<size_t>(1, output.size() / 4096);
+        for (size_t i = 0; i < output.size(); i += step)
+            if (output[i] != reference(i % l.rows, i / l.rows))
+                throw std::runtime_error("matrix mismatch at element " + std::to_string(i));
+        if (output.back() != reference(l.rows - 1, tokens - 1))
+            throw std::runtime_error("last element mismatch");
+    }
+};
+
+template <Type T, unsigned Columns> void check_tile() {
+    using Tile = RowTile<T>;
+    const Sample sample(T, 128, 544, Columns, RowPolicy::automatic);
+    const auto &l = sample.l;
+    std::vector<float> result(128 * Columns);
+    // Exercise the same register rotation and producer/consumer mapping on the host.
+    for (unsigned tid = 0; tid < threads; ++tid) {
+        float acc[tile_rows][Columns]{};
+        for (unsigned base = 0; base < l.k / 32; base += group) {
+            const auto b = base + tid % group;
+            for (unsigned start = 0; start < tile_rows; start += Tile::stage) {
+                for (unsigned j = 0; j < Tile::stage && b < l.k / 32; ++j) {
+                    const unsigned slot = Tile::slot(tid, j);
+                    const auto row = Tile::loader_row(slot, start);
+                    if (slot >= threads * Tile::stage || slot % group != tid % group ||
+                        row != tid / group * tile_rows + start + j)
+                        throw std::runtime_error("tile ownership mismatch");
+                    typename Tile::Packed p;
+                    uint16_t scale;
+                    const auto *ptr = sample.packed.data();
+                    std::memcpy(&p, ptr + row * l.payload_stride + b * sizeof(p), sizeof(p));
+                    std::memcpy(&scale, ptr + l.scale_offset + row * l.scale_stride + 2 * b, 2);
+                    auto w = QuantTraits<T>::unpack(p);
+                    for (unsigned c = 0; c < Columns; ++c) {
+                        const auto i = c * l.k / 32 + b;
+                        Int8Block x;
+                        std::memcpy(&x, sample.bytes.data() + i * 32, 32);
+                        acc[j][c] += dot32(w, x) * fp16(scale) * sample.scales[i];
+                    }
+                }
+                Tile::rotate(acc);
+            }
+        }
+        for (unsigned r = 0; r < tile_rows; ++r)
+            for (unsigned c = 0; c < Columns; ++c)
+                result[c * l.rows + tid / group * tile_rows + r] += acc[r][c];
+    }
+    sample.verify(result);
+}
+
+void check_dispatch() {
+    auto expect = [](Type type, unsigned rows, unsigned k, unsigned stride, unsigned limit) {
+        const auto l = layout(type, k, rows, RowPolicy::automatic);
+        if (l.payload_stride != stride || narrow_columns(l, limit) != 2 ||
+            narrow_columns(l, limit + 1) != 4)
+            throw std::runtime_error("automatic layout or tile mismatch");
+    };
+    expect(Type::iq4, 256, 2048, 1040, 128);
+    expect(Type::q8, 256, 2048, 2064, 512);
+    expect(Type::iq4, 2048, 256, 128, 64);
+    expect(Type::q8, 2048, 256, 272, 16);
+    expect(Type::iq4, 2048, 2048, 1040, 16);
+    expect(Type::q8, 2048, 2048, 2064, 2);
+    expect(Type::q8, 8192, 256, 272, 8);
+    expect(Type::iq4, 131, 2080, 1040, 2);
+    const auto compact = layout(Type::q8, 2048, 256, RowPolicy::compact);
+    if (narrow_columns(compact, 512) != 4)
+        throw std::runtime_error("compact Q8 tile mismatch");
+    const auto down = layout(Type::q8, 256, 2048, RowPolicy::automatic);
+    const auto compact_down = layout(Type::q8, 256, 2048, RowPolicy::compact);
+    if (gemm_columns(down, 31) != 4 || gemm_columns(down, 32) != 32 ||
+        gemm_columns(down, 33) != 4 || gemm_columns(down, 34) != 32 ||
+        gemm_columns(compact_down, 33) != 32 || gemm_columns(compact, 256) != 32)
+        throw std::runtime_error("wide Q8 tile dispatch mismatch");
+    const auto iq4_down = layout(Type::iq4, 256, 2048, RowPolicy::padded);
+    const auto iq4_mixer = layout(Type::iq4, 8192, 260, RowPolicy::automatic);
+    if (gemm_columns(iq4_down, 31) != 2 || gemm_columns(iq4_down, 32) != 32 ||
+        gemm_columns(iq4_down, 33) != 32 || narrow_columns(iq4_down, 33) != 2 ||
+        gemm_columns(iq4_mixer, 31) != 4 || gemm_columns(iq4_mixer, 256) != 32)
+        throw std::runtime_error("wide IQ4 tile dispatch mismatch");
+}
+
+void check(hipError_t status) {
+    core::check(status, -1, "quant kernel test");
+}
+
+template <class T> struct Buffer {
+    T *ptr{};
+    explicit Buffer(size_t n) {
+        check(hipMalloc(reinterpret_cast<void **>(&ptr), n * sizeof(T)));
+    }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+    ~Buffer() {
+        (void)hipFree(ptr);
+    }
+
+    void upload(const std::vector<T> &src) {
+        check(hipMemcpy(ptr, src.data(), src.size() * sizeof(T), hipMemcpyHostToDevice));
+    }
+    std::vector<T> read(size_t count) {
+        std::vector<T> dst(count);
+        check(hipMemcpy(dst.data(), ptr, count * sizeof(T), hipMemcpyDeviceToHost));
+        return dst;
+    }
+};
+
+constexpr unsigned rounds = 9;
+constexpr unsigned launches = 50;
+
+struct Trial {
+    Binding weights;
+    unsigned columns;
+    std::array<float, rounds> us{};
+};
+
+void bench(int device, Type type, unsigned rows, unsigned k, unsigned tokens) {
+    const Sample s(type, rows, k, tokens, RowPolicy::compact);
+    const Sample padded(type, rows, k, tokens, RowPolicy::padded);
+    const auto needed = s.packed.size() + padded.packed.size() +
+                        s.x.size() * (sizeof(float) + sizeof(int8_t)) +
+                        (s.scales.size() + tokens * rows) * sizeof(float);
+    size_t free_bytes, total_bytes;
+    check(hipMemGetInfo(&free_bytes, &total_bytes));
+    if (free_bytes < needed)
+        throw std::runtime_error("HIP " + std::to_string(device) + " benchmark short by " +
+                                 std::to_string(needed - free_bytes) + " bytes");
+    Buffer<char> data(s.packed.size()), extra(padded.packed.size());
+    Buffer<float> input(s.x.size()), scales(s.scales.size()), output(tokens * rows);
+    Buffer<int8_t> values(s.x.size());
+    data.upload(s.packed);
+    extra.upload(padded.packed);
+    input.upload(s.x);
+    const Activations x{values.ptr, scales.ptr};
+    check(quantize(input.ptr, x, tokens, k, nullptr));
+    if (values.read(s.bytes.size()) != s.bytes || scales.read(s.scales.size()) != s.scales)
+        throw std::runtime_error("activation quantization mismatch");
+
+    const Binding compact{s.l, data.ptr, data.ptr + s.l.scale_offset};
+    const Binding aligned{padded.l, extra.ptr, extra.ptr + padded.l.scale_offset};
+    std::vector<Trial> trials;
+    for (unsigned columns : {2u, 4u}) {
+        trials.push_back({compact, columns});
+        if (s.l.payload_stride != padded.l.payload_stride)
+            trials.push_back({aligned, columns});
+        if (tokens == 1)
+            break;
+    }
+    auto run = [&](const Trial &trial) {
+        check(matmul(trial.weights, x, output.ptr, tokens, nullptr, trial.columns));
+    };
+    for (const auto &trial : trials) {
+        check(hipMemset(output.ptr, 0xff, tokens * rows * sizeof(float)));
+        run(trial);
+        s.verify(output.read(tokens * rows));
+    }
+
+    const auto automatic = layout(type, k, rows, RowPolicy::automatic);
+    const auto &selected = automatic.payload_stride == s.l.payload_stride ? compact : aligned;
+    check(hipMemset(output.ptr, 0xff, tokens * rows * sizeof(float)));
+    check(matmul(selected, x, output.ptr, tokens, nullptr));
+    s.verify(output.read(tokens * rows));
+
+    // CPU reference checks leave the GPU idle, especially on large shapes.
+    using Clock = std::chrono::steady_clock;
+    const auto warm_until = Clock::now() + std::chrono::milliseconds(20);
+    do {
+        for (const auto &trial : trials)
+            for (unsigned i = 0; i < 8; ++i)
+                run(trial);
+        check(hipStreamSynchronize(nullptr));
+    } while (Clock::now() < warm_until);
+
+    hipEvent_t start, stop;
+    check(hipEventCreate(&start));
+    check(hipEventCreate(&stop));
+    for (unsigned r = 0; r < rounds; ++r) {
+        // Rotate first position and reverse each second pass through the orders.
+        for (unsigned j = 0; j < trials.size(); ++j) {
+            const auto index = (r + j) % trials.size();
+            auto &trial = trials[(r / trials.size()) % 2 ? trials.size() - 1 - index : index];
+            for (unsigned i = 0; i < 5; ++i)
+                run(trial);
+            check(hipEventRecord(start, nullptr));
+            for (unsigned i = 0; i < launches; ++i)
+                run(trial);
+            check(hipEventRecord(stop, nullptr));
+            check(hipEventSynchronize(stop));
+            float ms;
+            check(hipEventElapsedTime(&ms, start, stop));
+            trial.us[r] = ms * 1000 / launches;
+        }
+    }
+    check(hipEventDestroy(stop));
+    check(hipEventDestroy(start));
+    for (const auto &trial : trials) {
+        auto sorted = trial.us;
+        std::ranges::sort(sorted);
+        const float median = sorted[rounds / 2];
+        std::cout << "GPU=" << device << " " << format(type).name << " M=" << rows << " K=" << k
+                  << " N=" << tokens << " stride=" << trial.weights.layout.payload_stride
+                  << " columns=" << (tokens == 1 ? 1 : trial.columns) << " median_us=" << median
+                  << " TOPS=" << 2.0 * rows * k * tokens / (median * 1e6) << " samples_us=";
+        for (unsigned i = 0; i < rounds; ++i)
+            std::cout << (i ? "," : "") << trial.us[i];
+        std::cout << '\n';
+    }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        check_dispatch();
+        check_tile<Type::iq4, 2>();
+        check_tile<Type::iq4, 4>();
+        check_tile<Type::q8, 2>();
+        check_tile<Type::q8, 4>();
+        if (argc == 1)
+            return 0;
+        if (argc != 2 || std::string_view(argv[1]) != "--mi50")
+            throw std::invalid_argument("expected --mi50");
+        core::inspect_devices(0);
+        for (int id : {0, 1}) {
+            check(hipSetDevice(id));
+            for (auto type : {Type::iq4, Type::q8}) {
+                for (unsigned n : {1u, 2u, 5u})
+                    bench(id, type, 131, 2080, n);
+                for (unsigned n : {1u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u}) {
+                    bench(id, type, 256, 2048, n);
+                    bench(id, type, 2048, 256, n);
+                    bench(id, type, 2048, 2048, n);
+                    if (type == Type::q8)
+                        bench(id, type, 8192, 256, n);
+                }
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
+}

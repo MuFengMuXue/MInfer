@@ -1,0 +1,110 @@
+#include "models/blocks/gdn/gdn_block.hpp"
+#include "runtime/device.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <span>
+#include <string_view>
+
+namespace minfer::engine {
+namespace {
+// The same activation storage is reused after all input projections finish.
+quant::Activations workspace(Scratch &tmp, unsigned n, size_t hidden, size_t width,
+                             const quant::Binding &output) {
+    if (!n || n > 4096 || !hidden || hidden > INT32_MAX || !width || width > INT32_MAX ||
+        output.layout.k != width || output.layout.rows != hidden)
+        throw std::invalid_argument("invalid local attention projection dimensions");
+    return tmp.activations(n * std::max(hidden, width));
+}
+
+bool gdn_output_quant_enabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MINFER_GDN_OUTPUT_QUANT");
+        return !e || std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
+bool gdn_decode_project_enabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MINFER_GDN_DECODE_PROJECT");
+        return !e || std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
+bool finish_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
+                gdn::State state, gdn::Scan scan, const float *qkvz, const float *ba,
+                float *gated, quant::Activations x, float *output, float *peer, bool bf16) {
+    const size_t n = batch.n;
+    const size_t width = size_t(shape.values) * shape.width;
+    const size_t channels = 2 * size_t(shape.keys) * shape.width + width;
+    const bool fused_output = n >= 32 && quant::repacked_supported(*w.output, n) &&
+        reinterpret_cast<uintptr_t>(x.values) % alignof(uint4) == 0 &&
+        reinterpret_cast<uintptr_t>(x.scales) % alignof(float) == 0 &&
+        reinterpret_cast<uintptr_t>(output) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(w.output->payload) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(w.output->scales) % 2 == 0 &&
+        (!peer || reinterpret_cast<uintptr_t>(peer) % 16 == 0);
+    const bool output_quant_enabled = gdn_output_quant_enabled();
+    if (n == 1)
+        scan = gdn::Scan{.decode = scan.decode};
+    if (fused_output && output_quant_enabled) {
+        gdn::Outputs outputs{tmp.take(n * channels), tmp.take(n * width), gated, x};
+        if (const auto count = scan.floats(shape, batch.n))
+            scan.scratch = tmp.take(count);
+        core::check(gdn::apply(shape, w.recurrence, state, qkvz, ba, outputs, n, batch.stream,
+                               scan),
+                    batch.rank, "GDN recurrence");
+        core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16),
+                    batch.rank, "GDN output projection");
+        return peer != nullptr;
+    }
+    const bool decode_quant = output_quant_enabled && n == 1 && !peer && !bf16 &&
+        quant::token_major_projection_supported(*w.output, n) && x.values && x.scales &&
+        reinterpret_cast<uintptr_t>(x.values) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(x.scales) % alignof(float) == 0;
+    const bool project = decode_quant && gdn_decode_project_enabled() &&
+        gdn::decode_projection_supported(shape, *w.output, batch.n);
+    gdn::Outputs outputs{tmp.take(n * channels), tmp.take(n * width),
+                         project ? nullptr : gated};
+    if (project) {
+        outputs.projection = w.output;
+        outputs.projected = output;
+    } else if (decode_quant) {
+        outputs.output_x = x;
+    }
+    if (const auto count = scan.floats(shape, batch.n))
+        scan.scratch = tmp.take(count);
+    core::check(gdn::apply(shape, w.recurrence, state, qkvz, ba, outputs, n, batch.stream, scan),
+                batch.rank, "GDN recurrence");
+    if (project)
+        return false;
+    if (decode_quant) {
+        core::check(quant::matmul(*w.output, x, output, n, batch.stream), batch.rank,
+                    "GDN output projection");
+        return false;
+    }
+    return batch.apply(*w.output, gated, output, x, peer, bf16);
+}
+} // namespace
+
+bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
+             gdn::State state, gdn::Scan scan, const float *input, quant::Activations ready,
+             float *output, float *peer, bool bf16) {
+    const size_t n = batch.n;
+    const size_t width = size_t(shape.values) * shape.width;
+    const size_t channels = 2 * size_t(shape.keys) * shape.width + width;
+    if (!shape.keys || channels + width > INT32_MAX ||
+        w.qkv_gate->layout.rows != channels + width || w.beta_alpha->layout.rows != 2 * shape.values)
+        throw std::invalid_argument("invalid local GDN projection dimensions");
+    auto *qkvz = tmp.take(n * (channels + width));
+    auto *ba = tmp.take(n * 2 * shape.values);
+    auto *gated = tmp.take(n * width);
+    auto x = workspace(tmp, batch.n, w.qkv_gate->layout.k, width, *w.output);
+    batch.shared(input, ready, x, {{*w.qkv_gate, qkvz, "GDN QKVZ projection"},
+                                   {*w.beta_alpha, ba, "GDN beta/alpha projection"}});
+    return finish_gdn(batch, tmp, shape, w, state, scan, qkvz, ba, gated, x, output, peer, bf16);
+}
+
+
+} // namespace minfer::engine

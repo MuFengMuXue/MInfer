@@ -1,0 +1,160 @@
+#include "comm/mailbox.hpp"
+#include <cstdlib>
+#include <string_view>
+#include <hip/hip_runtime.h>
+
+namespace minfer::core {
+namespace {
+
+// A single workgroup owns the whole vector. Both ranks publish before
+// waiting. To publish s+2, the peer must have received our s+1, which
+// our stream only publishes after finishing all reads of slot s.
+__global__ void exchange_row(unsigned rank, DecodeHeader *local, DecodeHeader *remote,
+                             unsigned *failure, float *partial, unsigned width) {
+    __shared__ unsigned seq, stop;
+    if (threadIdx.x == 0) {
+        seq = local->sequence + 1;
+        stop = local->stopped;
+    }
+    __syncthreads();
+    if (stop)
+        return;
+
+    const unsigned slot = seq & 1;
+    const size_t offset = size_t(slot) * width;
+    auto *dst = reinterpret_cast<float *>(remote + 1) + offset;
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
+        dst[i] = partial[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __hip_atomic_store(&remote->ready[slot], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const auto start = clock64();
+        while (__hip_atomic_load(&local->ready[slot], __ATOMIC_ACQUIRE,
+                                 __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+            if (clock64() - start > 2000000000LL) {
+                // Later exchanges on this stream must not publish or wait.
+                local->stopped = 1;
+                *failure = 1;
+                stop = 1;
+                break;
+            }
+        }
+        local->sequence = seq;
+    }
+    __syncthreads();
+    if (stop)
+        return;
+    const auto *src = reinterpret_cast<const float *>(local + 1) + offset;
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
+        partial[i] = rank ? src[i] + partial[i] : partial[i] + src[i];
+}
+
+// Keep each lane's local values live across the handshake. A second
+// vector covers wider rows without assigning a second block to the mailbox.
+template <unsigned Vectors>
+__global__ __launch_bounds__(512) void exchange_row_vec(unsigned rank, DecodeHeader *local,
+                                                        DecodeHeader *remote, unsigned *failure,
+                                                        float *partial, unsigned width) {
+    __shared__ unsigned seq, stop;
+    const unsigned tid = threadIdx.x;
+    if (tid == 0) {
+        seq = local->sequence + 1;
+        stop = local->stopped;
+    }
+    __syncthreads();
+    if (stop)
+        return;
+
+    const unsigned slot = seq & 1;
+    const size_t offset = size_t(slot) * width;
+    const auto *own = reinterpret_cast<const float4 *>(partial);
+    auto *dst = reinterpret_cast<float4 *>(reinterpret_cast<float *>(remote + 1) + offset);
+    const unsigned count = width / 4;
+    float4 value[Vectors]{};
+#pragma unroll
+    for (unsigned j = 0; j < Vectors; ++j) {
+        const unsigned i = tid + j * 512;
+        if (i < count) {
+            value[j] = own[i];
+            dst[i] = value[j];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(&remote->ready[slot], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const auto start = clock64();
+        while (__hip_atomic_load(&local->ready[slot], __ATOMIC_ACQUIRE,
+                                 __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+            if (clock64() - start > 2000000000LL) {
+                local->stopped = 1;
+                *failure = 1;
+                stop = 1;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        local->sequence = seq;
+    }
+    __syncthreads();
+    if (stop)
+        return;
+    __builtin_amdgcn_buffer_wbinvl1();
+    const auto *src =
+        reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(local + 1) + offset);
+#pragma unroll
+    for (unsigned j = 0; j < Vectors; ++j) {
+        const unsigned i = tid + j * 512;
+        if (i >= count)
+            continue;
+        const float4 peer = src[i];
+        float4 out;
+        if (rank) {
+            out.x = __fadd_rn(peer.x, value[j].x);
+            out.y = __fadd_rn(peer.y, value[j].y);
+            out.z = __fadd_rn(peer.z, value[j].z);
+            out.w = __fadd_rn(peer.w, value[j].w);
+        } else {
+            out.x = __fadd_rn(value[j].x, peer.x);
+            out.y = __fadd_rn(value[j].y, peer.y);
+            out.z = __fadd_rn(value[j].z, peer.z);
+            out.w = __fadd_rn(value[j].w, peer.w);
+        }
+        reinterpret_cast<float4 *>(partial)[i] = out;
+    }
+}
+
+bool vector_enabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MINFER_DECODE_MAILBOX_VEC");
+        return !e || std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
+bool aligned16(const void *ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignof(float4) == 0;
+}
+
+} // namespace
+
+hipError_t decode_sum(unsigned rank, DecodePort port, float *partial, unsigned width,
+                      hipStream_t stream) {
+    const void *local_payload = reinterpret_cast<const char *>(port.local) + sizeof(DecodeHeader);
+    const void *remote_payload = reinterpret_cast<const char *>(port.remote) + sizeof(DecodeHeader);
+    const bool vector = vector_enabled() && width && width % 4 == 0 && width / 4 <= 1024 &&
+                        aligned16(partial) && aligned16(local_payload) &&
+                        aligned16(remote_payload);
+    if (vector && width > 2048)
+        exchange_row_vec<2><<<1, 512, 0, stream>>>(
+            rank, port.local, port.remote, port.mapped_failure, partial, width);
+    else if (vector)
+        exchange_row_vec<1><<<1, 512, 0, stream>>>(
+            rank, port.local, port.remote, port.mapped_failure, partial, width);
+    else
+        exchange_row<<<1, 256, 0, stream>>>(rank, port.local, port.remote, port.mapped_failure,
+                                            partial, width);
+    return hipGetLastError();
+}
+} // namespace minfer::core

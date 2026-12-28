@@ -346,6 +346,11 @@ class Service {
             flush_window();
     }
 
+    size_t queued_count() const {
+        std::lock_guard lock(wake_->mutex);
+        return queue.size();
+    }
+
     void log_prefill(Request &request, const GenerationProgress &progress) {
         const double hit = progress.total ? 100.0 * progress.prefix.reused / progress.total : 0.0;
         const size_t base = request.prefill_events == 0
@@ -357,8 +362,9 @@ class Service {
         const double chunk_tps = chunk && chunk_ms > 0 ? chunk * 1000.0 / chunk_ms : 0.0;
         const double usage =
             context_ ? 100.0 * double(progress.processed) / double(context_) : 0.0;
-        minfer::cli::log_info("Prefill batch  #token-usage: {:.1f}%, #cache-hit: {:.1f}%, #pp-tps: {:.1f}",
-                            usage, hit, chunk_tps);
+        minfer::cli::log_info(
+            "Prefill batch  #token-usage: {:.1f}%, #cache-hit: {:.1f}%, #pp-tps: {:.1f}, #queue: {}",
+            usage, hit, chunk_tps, queued_count());
     }
 
     void log_decode(const Request &request, const GenerationProgress &progress) {
@@ -370,8 +376,9 @@ class Service {
                                : 0.0;
         const double usage = context_
             ? 100.0 * double(request.tokens.size() + progress.generated) / double(context_) : 0.0;
-        minfer::cli::log_info("Decode batch   #token-usage: {:.1f}%, #token-gen: {}, #tg-tps: {:.1f}",
-                            usage, progress.generated, tps);
+        minfer::cli::log_info(
+            "Decode batch   #token-usage: {:.1f}%, #token-gen: {}, #tg-tps: {:.1f}, #queue: {}",
+            usage, progress.generated, tps, queued_count());
     }
 
     bool flush_pending_locked(Request &request, bool reasoning_channel, bool all) {

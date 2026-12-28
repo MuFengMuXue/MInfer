@@ -235,14 +235,6 @@ class Service {
         return std::chrono::duration<double, std::milli>(b - a).count();
     }
 
-    static double percentile(std::vector<double> values, double q) {
-        if (values.empty())
-            return 0.0;
-        std::ranges::sort(values);
-        const size_t i = std::min(values.size() - 1, size_t(q * double(values.size() - 1)));
-        return values[i];
-    }
-
     unsigned active_count_locked() const {
         unsigned n = 0;
         for (const auto &a : active_)
@@ -251,76 +243,8 @@ class Service {
         return n;
     }
 
-    unsigned count_phase_locked(engine::SlotPhase phase) const {
-        unsigned n = 0;
-        for (const auto &a : active_)
-            if (a.request && a.bound && a.phase == phase)
-                ++n;
-        return n;
-    }
-
     void flush_window() {
         std::lock_guard stats_lock(completions_mutex_);
-        if (!window_tokens_ && !window_done_ && !window_cancelled_ && !window_failed_ &&
-            window_latencies_.empty()) {
-            window_active_ = false;
-            max_prefill_block_ms_ = 0.0;
-            return;
-        }
-        unsigned running = 0, prefill = 0, decoding = 0, queued = 0;
-        {
-            std::lock_guard lock(wake_->mutex);
-            running = active_count_locked();
-            prefill = count_phase_locked(engine::SlotPhase::prefill);
-            decoding = count_phase_locked(engine::SlotPhase::decode);
-            queued = unsigned(queue.size());
-        }
-        const auto now = Clock::now();
-        const double elapsed = window_active_ ? std::chrono::duration<double>(now - window_start_).count()
-                                              : 0.0;
-        const double tps = elapsed > 0 ? double(window_tokens_) / elapsed : 0.0;
-        const double steady_tps = elapsed > 0 ? double(window_steady_tokens_) / elapsed : 0.0;
-        std::string widths;
-        for (unsigned w = 1; w < window_widths_.size(); ++w) {
-            if (!window_widths_[w])
-                continue;
-            if (!widths.empty())
-                widths += ',';
-            widths += std::to_string(w) + ":" + std::to_string(window_widths_[w]);
-        }
-        if (widths.empty())
-            widths = "none";
-        minfer::cli::log_debug(
-            "Serve window  #running: {}, #prefill: {}, #decoding: {}, #queued: {}, #batch: {}, "
-            "#done: {}, #cancelled: {}, #failed: {}, #prompt-reused: {}, #prompt-recomputed: {}, "
-            "#tg-tps: {:.1f}, #decode-tps: {:.1f}, #no-token: {}, #max-prefill-block-ms: {:.1f}",
-            running, prefill, decoding, queued, widths, window_done_, window_cancelled_,
-            window_failed_, window_reused_, window_recomputed_, tps, steady_tps,
-            window_no_tokens_, max_prefill_block_ms_);
-        if (!window_latencies_.empty()) {
-            std::vector<double> queue_ms, ttft_ms, completion_ms;
-            queue_ms.reserve(window_latencies_.size());
-            ttft_ms.reserve(window_latencies_.size());
-            completion_ms.reserve(window_latencies_.size());
-            for (const auto &l : window_latencies_) {
-                queue_ms.push_back(l.queue_ms);
-                if (l.ttft_ms >= 0)
-                    ttft_ms.push_back(l.ttft_ms);
-                completion_ms.push_back(l.complete_ms);
-            }
-            const double q50 = percentile(ttft_ms, 0.5), q95 = percentile(ttft_ms, 0.95);
-            const double qmax = ttft_ms.empty() ? 0.0 : *std::ranges::max_element(ttft_ms);
-            const double i50 = percentile(window_intervals_ms_, 0.5);
-            const double i95 = percentile(window_intervals_ms_, 0.95);
-            const double imax = window_intervals_ms_.empty()
-                                    ? 0.0 : *std::ranges::max_element(window_intervals_ms_);
-            minfer::cli::log_debug(
-                "Serve latency #queue-p50: {:.1f}, #ttft-p50: {:.1f}, #ttft-p95: {:.1f}, "
-                "#ttft-max: {:.1f}, #interval-p50: {:.1f}, #interval-p95: {:.1f}, "
-                "#interval-max: {:.1f}, #complete-max: {:.1f}",
-                percentile(queue_ms, 0.5), q50, q95, qmax, i50, i95, imax,
-                *std::ranges::max_element(completion_ms));
-        }
         window_tokens_ = window_steady_tokens_ = window_no_tokens_ = 0;
         window_done_ = window_cancelled_ = window_failed_ = 0;
         window_reused_ = window_recomputed_ = 0;

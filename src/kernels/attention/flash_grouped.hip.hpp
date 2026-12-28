@@ -111,7 +111,7 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
                 : score[h] * (width == 256 ? (1.f / 16.f) : rsqrtf(float(width)));
             const float v = live ? scaled : -INFINITY;
             float next = v;
-            if constexpr (PairRows) {
+            if constexpr (PairRows || Compact) {
                 // Match the lane exchanges of wave_sum without extra bpermutes.
                 next = fmaxf(next, __shfl_xor(next, 32, 64));
                 next = fmaxf(next, __int_as_float(__builtin_amdgcn_ds_swizzle(
@@ -229,7 +229,9 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
                     const float w = tiled
                         ? __int_as_float(__builtin_amdgcn_readlane(__float_as_int(weights[h]), j + u))
                         : __shfl(weights[h], j + u, 64);
-                    if (Dense || w != 0) {
+                    // Compact visits only visible groups and the causal tail.
+                    // A zero softmax weight contributes zero for finite Q8 values.
+                    if (Dense || Compact || w != 0) {
 #pragma unroll
                         for (unsigned i = 0; i < 4; ++i)
                             accum[h][i] += w * v[i];

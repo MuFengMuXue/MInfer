@@ -90,6 +90,9 @@ for body in re.split(r"\s+\.type\s+\S+,@function", asm):
         if (lds != param * (64 * 36 + 32 * 8) or dot != rows * 16 * param
                 or perm != (rows * 48 if type_id == "20" else 0)):
             raise SystemExit("unexpected fused expert storage or projection counts")
+    elif variant == "_paired_down":
+        if lds != 8 * 11 * 36:
+            raise SystemExit("unexpected paired Down activation panel size")
     elif lds > 16384 or bool(lds) != (kind == "gemm"):
         raise SystemExit("unexpected LDS allocation")
     if bool(perm) != (type_id == "20"):

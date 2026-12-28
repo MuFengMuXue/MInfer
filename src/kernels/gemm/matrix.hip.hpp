@@ -44,8 +44,8 @@ template <Type T, unsigned Width> __device__ void multiply_vector(Matrix w, Acti
 
 // Each lane loads a packed 32-value block. Transpose the words in LDS so
 // consecutive lanes can read different blocks without a 32-byte bank stride.
-template <unsigned Chunk = 1> struct WidePanel {
-    static constexpr unsigned entries = wide_columns * group;
+template <unsigned Chunk = 1, unsigned Entries = wide_columns * group> struct WidePanel {
+    static constexpr unsigned entries = Entries;
     static constexpr unsigned words_per_block = sizeof(Int8Block) / sizeof(uint32_t);
     static_assert(words_per_block % Chunk == 0);
     alignas(16) uint32_t words[words_per_block / Chunk][entries][Chunk];

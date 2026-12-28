@@ -62,7 +62,7 @@ hipError_t launch_grouped(Matrix w, Activations x, float *output, Routing g, hip
     const unsigned tiles = tile_capacity<Columns>(g.slots, g.experts);
     if constexpr (T == Type::iq4) {
         if (short_down(w, g)) {
-            if (w.blocks == 11) {
+            if (w.blocks == paired_down_blocks) {
                 if constexpr (Columns == ExpertTile::wide_columns) {
                     if (w.rows % (2 * groups) == 0) {
                         const dim3 grid(w.rows / (2 * groups), tiles);

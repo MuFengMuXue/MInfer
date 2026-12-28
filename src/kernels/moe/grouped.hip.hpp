@@ -27,6 +27,8 @@ __device__ __forceinline__ float reduce_eight_first(float value) {
     return value;
 }
 
+constexpr unsigned paired_down_blocks = 11; // Gemma 4 expert Down, K=352
+
 // Reuse each unpacked weight block across routed columns, keeping the
 // grouped GEMV K partition and writing directly to token-major slots.
 template <Type T, unsigned Width, unsigned Columns, bool Fold = false, unsigned Rows = 1>
@@ -44,6 +46,23 @@ void grouped_gemm(Matrix w, Activations x, float *output, Routing g) {
     if (!tile.count)
         return;
     const unsigned row = (blockIdx.x * (threads / Width) + threadIdx.x / Width) * Rows;
+    constexpr bool staged = Fold && Rows == 2;
+    static_assert(!staged || (wide && T == Type::iq4));
+    const auto *blocks = reinterpret_cast<const Int8Block *>(x.values);
+    __shared__ WidePanel<1, Columns * paired_down_blocks> panel;
+    if constexpr (staged) {
+        // All row groups share the entire K dimension. Replicate the last
+        // slot for padding so every lane can read the panel unconditionally.
+        static_assert(panel.entries <= threads);
+        const unsigned tid = threadIdx.x;
+        if (tid < panel.entries) {
+            const unsigned c = min(tid / paired_down_blocks, tile.count - 1);
+            const unsigned slot = g.order[tile.first + c];
+            const unsigned i = slot * paired_down_blocks + tid % paired_down_blocks;
+            panel.put(tid, blocks[i], x.scales[i]);
+        }
+        __syncthreads();
+    }
     if (row >= w.rows)
         return;
     const unsigned lane = threadIdx.x % Width;
@@ -59,8 +78,9 @@ void grouped_gemm(Matrix w, Activations x, float *output, Routing g) {
         }
     }
     float acc[Rows][Columns]{};
-    const auto *blocks = reinterpret_cast<const Int8Block *>(x.values);
-    for (unsigned b = lane; b < w.blocks; b += Width) {
+    const unsigned count = staged ? paired_down_blocks : w.blocks;
+#pragma unroll 1
+    for (unsigned b = lane; b < count; b += Width) {
         Int8Block values[Rows];
         float scale[Rows];
 #pragma unroll
@@ -70,12 +90,12 @@ void grouped_gemm(Matrix w, Activations x, float *output, Routing g) {
         }
 #pragma unroll
         for (unsigned c = 0; c < Columns; ++c) {
-            // Paired rows read input zero for padding and mask only the stores.
+            // Paired rows mask only the stores.
             if (Rows == 1 && c >= tile.count)
                 continue;
-            const Index i = inputs[c] + b;
-            const auto input = blocks[i];
-            const float xs = x.scales[i];
+            const Index i = staged ? c * paired_down_blocks + b : inputs[c] + b;
+            const auto input = staged ? panel.get(i) : blocks[i];
+            const float xs = staged ? panel.scales[i] : x.scales[i];
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
                 // Fold the first W16 shuffle locally. Round each product
@@ -90,6 +110,10 @@ void grouped_gemm(Matrix w, Activations x, float *output, Routing g) {
                     acc[r][c] += dot * factor;
                 }
             }
+            // Limit live LDS reads to two columns on gfx906.
+            if constexpr (staged)
+                if (c % 2 == 1)
+                    __builtin_amdgcn_sched_barrier(0);
         }
     }
 #pragma unroll

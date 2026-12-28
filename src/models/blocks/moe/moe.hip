@@ -347,7 +347,7 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
         }
     }
     if (repacked_gate) {
-        build_repacked_tiles<<<1, 256, 0, stream>>>(tmp.offsets, experts, slots, tmp.repacked_tiles);
+        build_repacked_tiles<<<1, threads, 0, stream>>>(tmp.offsets, experts, slots, tmp.repacked_tiles);
         status = hipGetLastError();
         if (status != hipSuccess)
             return status;

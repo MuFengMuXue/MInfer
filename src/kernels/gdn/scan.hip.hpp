@@ -228,7 +228,7 @@ __device__ __forceinline__ float gdn_group_sum8(float x) {
 }
 #endif
 
-// Reference-style column-thread scan: 8 lanes per column, 8 columns per
+// Reference-style column-thread scan: 8 lanes per column, 8 to 32 columns per
 // block, Q/K/V staged 8 tokens at a time, DPP group reductions and the
 // previous token's output reduction overlapped with the current token.
 template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8>
@@ -251,10 +251,11 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     const unsigned key = (h % s.keys) * width;
     const unsigned qk_stride = s.keys * width;
 
-    __shared__ float4 sk[TT][width / 4];
-    __shared__ float4 sq[TT][width / 4];
-    __shared__ float sv[TT][COLS];
-    __shared__ float sbeta[TT], sdecay[TT];
+    struct Tile {
+        float4 k[TT][width / 4], q[TT][width / 4];
+        float v[TT][COLS], beta[TT], decay[TT];
+    };
+    __shared__ Tile tiles[2];
 
     float state[2 * B];
 #pragma unroll
@@ -272,44 +273,75 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         return (half * B4 + j) * LPC + ssub;
     };
 
-    float attn_lane = 0.f;
-    for (unsigned t0 = 0; t0 < tokens; t0 += TT) {
+    constexpr unsigned lanes_per_tile = COLS * LPC;
+    static_assert(TT == LPC && (TT * (width / 4)) % lanes_per_tile == 0);
+    constexpr unsigned loads = TT * (width / 4) / lanes_per_tile;
+    struct Pending {
+        float4 q[loads], k[loads];
+        float v, beta, decay;
+    };
+    auto fetch = [&](unsigned t0) {
+        Pending next{};
         const unsigned nt = min(TT, tokens - t0);
-        if (t0)
-            __syncthreads();
         const float *qsrc = qk + size_t(t0) * 2 * qk_stride + key;
-        for (unsigned idx = tid; idx < nt * (width / 4); idx += COLS * LPC) {
+#pragma unroll
+        for (unsigned j = 0; j < loads; ++j) {
+            const unsigned idx = tid + j * lanes_per_tile;
             const unsigned tt = idx / (width / 4);
             const unsigned i4 = idx % (width / 4);
-            const float *row = qsrc + size_t(tt) * 2 * qk_stride;
-            const unsigned li = lds_index(i4);
-            sq[tt][li] = *reinterpret_cast<const float4 *>(row + 4 * i4);
-            sk[tt][li] = *reinterpret_cast<const float4 *>(row + qk_stride + 4 * i4);
+            if (tt < nt) {
+                const float *row = qsrc + size_t(tt) * 2 * qk_stride + 4 * i4;
+                next.q[j] = *reinterpret_cast<const float4 *>(row);
+                next.k[j] = *reinterpret_cast<const float4 *>(row + qk_stride);
+            }
         }
-        for (unsigned idx = tid; idx < nt * COLS; idx += COLS * LPC) {
-            const unsigned tt = idx / COLS;
-            const unsigned c = idx % COLS;
-            sv[tt][c] = conv[size_t(t0 + tt) * channels + 2 * qk_stride + block_col + c];
-        }
+        if (tid < nt * COLS)
+            next.v = conv[size_t(t0 + tid / COLS) * channels + 2 * qk_stride + block_col + tid % COLS];
         if (tid < nt) {
             const unsigned g = (t0 + tid) * 2 * s.values + h;
-            sbeta[tid] = gates[g];
-            sdecay[tid] = gates[g + s.values];
+            next.beta = gates[g];
+            next.decay = gates[g + s.values];
+        }
+        return next;
+    };
+
+    float attn_lane = 0.f;
+    // Keep the next global reads in registers until the current tile is consumed.
+    // Alternating LDS buffers lets one barrier publish stores and retire prior reads.
+    Pending next = fetch(0);
+    for (unsigned t0 = 0; t0 < tokens; t0 += TT) {
+        Tile &tile = tiles[(t0 / TT) & 1];
+#pragma unroll
+        for (unsigned j = 0; j < loads; ++j) {
+            const unsigned idx = tid + j * lanes_per_tile;
+            const unsigned tt = idx / (width / 4);
+            const unsigned li = lds_index(idx % (width / 4));
+            tile.q[tt][li] = next.q[j];
+            tile.k[tt][li] = next.k[j];
+        }
+        tile.v[tid / COLS][tid % COLS] = next.v;
+        if (tid < TT) {
+            tile.beta[tid] = next.beta;
+            tile.decay[tid] = next.decay;
         }
         __syncthreads();
+        if (t0 + TT < tokens)
+            next = fetch(t0 + TT);
+        const unsigned nt = min(TT, tokens - t0);
+#pragma unroll
         for (unsigned tt = 0; tt < nt; ++tt) {
             const unsigned t = t0 + tt;
             const float attn = gdn_group_sum8(attn_lane);
             if (t && sub == 0)
                 core[size_t(t - 1) * s.values * width + col] = attn * scale;
-            const float decay = sdecay[tt];
-            const float beta = sbeta[tt];
-            const float value = sv[tt][col_local];
+            const float decay = tile.decay[tt];
+            const float beta = tile.beta[tt];
+            const float value = tile.v[tt][col_local];
             float p[B];
 #pragma unroll
             for (unsigned j = 0; j < B4; ++j) {
-                const float4 klo = sk[tt][j * LPC + sub];
-                const float4 khi = sk[tt][(B4 + j) * LPC + sub];
+                const float4 klo = tile.k[tt][j * LPC + sub];
+                const float4 khi = tile.k[tt][(B4 + j) * LPC + sub];
                 p[4 * j + 0] = __fmul_rn(state[4 * j + 0], klo.x);
                 p[4 * j + 1] = __fmul_rn(state[4 * j + 1], klo.y);
                 p[4 * j + 2] = __fmul_rn(state[4 * j + 2], klo.z);
@@ -325,10 +357,10 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
             float a[B];
 #pragma unroll
             for (unsigned j = 0; j < B4; ++j) {
-                const float4 klo = sk[tt][j * LPC + sub];
-                const float4 khi = sk[tt][(B4 + j) * LPC + sub];
-                const float4 qlo = sq[tt][j * LPC + sub];
-                const float4 qhi = sq[tt][(B4 + j) * LPC + sub];
+                const float4 klo = tile.k[tt][j * LPC + sub];
+                const float4 khi = tile.k[tt][(B4 + j) * LPC + sub];
+                const float4 qlo = tile.q[tt][j * LPC + sub];
+                const float4 qhi = tile.q[tt][(B4 + j) * LPC + sub];
                 const float g0 = __fmul_rn(decay, state[4 * j + 0]);
                 const float g1 = __fmul_rn(decay, state[4 * j + 1]);
                 const float g2 = __fmul_rn(decay, state[4 * j + 2]);

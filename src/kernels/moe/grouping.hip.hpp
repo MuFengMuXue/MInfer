@@ -19,6 +19,20 @@ template <class T> __device__ T prefix(T value, unsigned lane) {
     return value;
 }
 
+// One full wave per group of experts. Padded lanes participate with zero.
+template <class Scan> __device__ Scan block_exclusive_prefix(Scan packed) {
+    __shared__ Scan totals[max_experts / wave];
+    const unsigned lane = threadIdx.x % wave, w = threadIdx.x / wave;
+    const Scan sum = prefix(packed, lane);
+    if (lane == wave - 1)
+        totals[w] = sum;
+    __syncthreads();
+    Scan before = sum - packed;
+    for (unsigned j = 0; j < w; ++j)
+        before += totals[j];
+    return before;
+}
+
 template <unsigned Columns>
 __device__ void write_tiles(quant::ExpertTile *tiles, unsigned index, unsigned start,
                             unsigned count, unsigned slots, unsigned experts) {
@@ -38,8 +52,7 @@ __global__ void group_slots(const unsigned *ids, unsigned *order, unsigned slots
     static_assert(!Long || Wide);
     using Scan = std::conditional_t<Wide, unsigned long long, unsigned>;
     __shared__ unsigned counts[max_experts];
-    __shared__ Scan totals[max_experts / wave];
-    const unsigned e = threadIdx.x, lane = e % wave, w = e / wave;
+    const unsigned e = threadIdx.x;
     counts[e] = 0;
     __syncthreads();
     for (unsigned i = e; i < slots; i += blockDim.x)
@@ -56,13 +69,7 @@ __global__ void group_slots(const unsigned *ids, unsigned *order, unsigned slots
         packed |= Scan((count + wide - 1) / wide) << 32;
     if constexpr (Long)
         packed |= Scan((count + span - 1) / span) << 48;
-    const Scan sum = prefix(packed, lane);
-    if (lane == wave - 1)
-        totals[w] = sum;
-    __syncthreads();
-    Scan before = sum - packed;
-    for (unsigned j = 0; j < w; ++j)
-        before += totals[j];
+    const Scan before = block_exclusive_prefix(packed);
     if (e >= experts)
         return;
 
@@ -85,57 +92,39 @@ __global__ void group_slots(const unsigned *ids, unsigned *order, unsigned slots
     }
 }
 
-// Each expert has a disjoint output interval. Rank matches in increasing
-// slot order instead of letting the order of atomic writes decide the layout.
 __global__ void build_repacked_tiles(const unsigned *offsets, unsigned experts, unsigned slots,
                                      quant::ExpertTile *tiles) {
-    __shared__ unsigned off_a[max_experts], off_b[max_experts], off_c[max_experts];
     const unsigned columns = quant::repacked_tile_columns(slots, experts);
     const unsigned cap_a = quant::repacked_tile_a_capacity(slots, experts, columns);
     const unsigned total = quant::repacked_tile_capacity(slots, experts);
     for (unsigned i = threadIdx.x; i < total; i += blockDim.x)
         tiles[i] = {0, 0};
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned a = 0, b = 0, c = 0;
-        for (unsigned e = 0; e < experts; ++e) {
-            const unsigned count = offsets[e + 1] - offsets[e];
-            off_a[e] = a;
-            off_b[e] = b;
-            off_c[e] = c;
-            const unsigned full = count / columns, rem = count % columns;
-            a += full + (rem > columns / 2);
-            if (columns == 64)
-                c += rem > 0 && rem <= 16;
-            b += columns == 64 ? (rem > 16 && rem <= 32)
-                               : (columns == 32 ? (rem > 0 && rem <= 16)
-                                                : (rem > 0 && rem <= 8));
-        }
-    }
-    __syncthreads();
-    const unsigned base_b = cap_a, base_c = cap_a + experts;
-    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
-        const unsigned start = offsets[e], count = offsets[e + 1] - start;
-        const unsigned full = count / columns, rem = count % columns;
-        unsigned ia = off_a[e], ib = off_b[e], ic = off_c[e];
-        for (unsigned j = 0; j < full; ++j)
-            tiles[ia++] = {start + j * columns, columns};
-        if (rem > columns / 2) {
-            tiles[ia] = {start + full * columns, rem};
-        } else if (columns == 64) {
-            if (rem > 16)
-                tiles[base_b + ib] = {start + full * columns, rem};
-            else if (rem > 0)
-                tiles[base_c + ic] = {start + full * columns, rem};
-        } else if (columns == 32) {
-            if (rem > 0)
-                tiles[base_b + ib] = {start + full * columns, rem};
-        } else if (rem > 0) {
-            tiles[base_b + ib] = {start + full * columns, rem};
-        }
+
+    // Pack three independent tile counts. Each sum is bounded by slots (<= 65535).
+    using Scan = unsigned long long;
+    const unsigned e = threadIdx.x;
+    const unsigned start = e < experts ? offsets[e] : 0;
+    const unsigned count = e < experts ? offsets[e + 1] - start : 0;
+    const unsigned full = count / columns, rem = count % columns;
+    const bool large = rem > columns / 2;
+    const bool small = columns == 64 && rem > 0 && rem <= 16;
+    const bool medium = rem && !large && !small;
+    const Scan packed = Scan(full + large) | (Scan(medium) << 16) | (Scan(small) << 32);
+    // The scan barrier also completes padding writes before any tile is populated.
+    const Scan before = block_exclusive_prefix(packed);
+    const unsigned first = before & 0xffff;
+    for (unsigned j = 0; j < full; ++j)
+        tiles[first + j] = {start + j * columns, columns};
+    if (rem) {
+        const unsigned index = large ? first + full
+                             : small ? cap_a + experts + unsigned(before >> 32)
+                                     : cap_a + unsigned((before >> 16) & 0xffff);
+        tiles[index] = {start + full * columns, rem};
     }
 }
 
+// Each expert has a disjoint output interval. Rank matches in increasing
+// slot order instead of letting the order of atomic writes decide the layout.
 __global__ void scatter_slots(const unsigned *ids, unsigned *order, unsigned slots,
                               const unsigned *offsets) {
     const unsigned e = blockIdx.x, lane = threadIdx.x;

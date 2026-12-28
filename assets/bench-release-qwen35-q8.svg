@@ -2,60 +2,60 @@
 <rect width="100%" height="100%" fill="#ffffff"/>
 <rect x="64.0" y="12.0" width="313.0" height="214.0" fill="none" stroke="#d0d7de" stroke-width="1"/>
 <line x1="64.0" y1="154.7" x2="377.0" y2="154.7" stroke="#edf0f3"/>
-<text x="58.0" y="157.7" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">1000</text>
+<text x="58.0" y="157.7" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">1000</text>
 <line x1="64.0" y1="83.3" x2="377.0" y2="83.3" stroke="#edf0f3"/>
-<text x="58.0" y="86.3" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">2000</text>
+<text x="58.0" y="86.3" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">2000</text>
 <line x1="64.0" y1="12.0" x2="377.0" y2="12.0" stroke="#edf0f3"/>
-<text x="58.0" y="15.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">3000</text>
-<text x="58.0" y="229.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">0</text>
+<text x="58.0" y="15.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">3000</text>
+<text x="58.0" y="229.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">0</text>
 <line x1="64.0" y1="226.0" x2="64.0" y2="230.0" stroke="#b6bec6"/>
-<text x="64.0" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">2K</text>
+<text x="64.0" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">2K</text>
 <line x1="142.2" y1="226.0" x2="142.2" y2="230.0" stroke="#b6bec6"/>
-<text x="142.2" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">4K</text>
+<text x="142.2" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">4K</text>
 <line x1="220.5" y1="226.0" x2="220.5" y2="230.0" stroke="#b6bec6"/>
-<text x="220.5" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">8K</text>
+<text x="220.5" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">8K</text>
 <line x1="298.8" y1="226.0" x2="298.8" y2="230.0" stroke="#b6bec6"/>
-<text x="298.8" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">16K</text>
+<text x="298.8" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">16K</text>
 <line x1="377.0" y1="226.0" x2="377.0" y2="230.0" stroke="#b6bec6"/>
-<text x="377.0" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">32K</text>
+<text x="377.0" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">32K</text>
 <path d="M64.0,53.4 L142.2,53.1 L220.5,60.9 L298.8,74.8 L377.0,97.9" fill="none" stroke="#1f77b4" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <circle cx="64.0" cy="53.4" r="3.2" fill="#1f77b4" stroke="#ffffff" stroke-width="1"/>
-<text x="60.0" y="46.4" text-anchor="start" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#1f77b4">2419</text>
+<text x="60.0" y="43.4" text-anchor="start" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f77b4">2419</text>
 <circle cx="142.2" cy="53.1" r="3.2" fill="#1f77b4" stroke="#ffffff" stroke-width="1"/>
-<text x="142.2" y="46.1" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#1f77b4">2424</text>
+<text x="142.2" y="43.1" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f77b4">2424</text>
 <circle cx="220.5" cy="60.9" r="3.2" fill="#1f77b4" stroke="#ffffff" stroke-width="1"/>
-<text x="220.5" y="53.9" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#1f77b4">2314</text>
+<text x="220.5" y="50.9" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f77b4">2314</text>
 <circle cx="298.8" cy="74.8" r="3.2" fill="#1f77b4" stroke="#ffffff" stroke-width="1"/>
-<text x="298.8" y="67.8" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#1f77b4">2120</text>
+<text x="298.8" y="64.8" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f77b4">2120</text>
 <circle cx="377.0" cy="97.9" r="3.2" fill="#1f77b4" stroke="#ffffff" stroke-width="1"/>
-<text x="381.0" y="90.9" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#1f77b4">1796</text>
+<text x="381.0" y="87.9" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f77b4">1796</text>
 <rect x="425.0" y="12.0" width="313.0" height="214.0" fill="none" stroke="#d0d7de" stroke-width="1"/>
 <line x1="425.0" y1="154.7" x2="738.0" y2="154.7" stroke="#edf0f3"/>
-<text x="419.0" y="157.7" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">50</text>
+<text x="419.0" y="157.7" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">50</text>
 <line x1="425.0" y1="83.3" x2="738.0" y2="83.3" stroke="#edf0f3"/>
-<text x="419.0" y="86.3" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">100</text>
+<text x="419.0" y="86.3" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">100</text>
 <line x1="425.0" y1="12.0" x2="738.0" y2="12.0" stroke="#edf0f3"/>
-<text x="419.0" y="15.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">150</text>
-<text x="419.0" y="229.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#8c959f">0</text>
+<text x="419.0" y="15.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">150</text>
+<text x="419.0" y="229.0" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#8c959f">0</text>
 <line x1="425.0" y1="226.0" x2="425.0" y2="230.0" stroke="#b6bec6"/>
-<text x="425.0" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">2K</text>
+<text x="425.0" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">2K</text>
 <line x1="503.2" y1="226.0" x2="503.2" y2="230.0" stroke="#b6bec6"/>
-<text x="503.2" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">4K</text>
+<text x="503.2" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">4K</text>
 <line x1="581.5" y1="226.0" x2="581.5" y2="230.0" stroke="#b6bec6"/>
-<text x="581.5" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">8K</text>
+<text x="581.5" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">8K</text>
 <line x1="659.8" y1="226.0" x2="659.8" y2="230.0" stroke="#b6bec6"/>
-<text x="659.8" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">16K</text>
+<text x="659.8" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">16K</text>
 <line x1="738.0" y1="226.0" x2="738.0" y2="230.0" stroke="#b6bec6"/>
-<text x="738.0" y="242.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#8c959f">32K</text>
+<text x="738.0" y="246.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#8c959f">32K</text>
 <path d="M425.0,62.1 L503.2,64.6 L581.5,70.8 L659.8,83.0 L738.0,100.7" fill="none" stroke="#2ca02c" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <circle cx="425.0" cy="62.1" r="3.2" fill="#2ca02c" stroke="#ffffff" stroke-width="1"/>
-<text x="421.0" y="55.1" text-anchor="start" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#2ca02c">114.9</text>
+<text x="421.0" y="52.1" text-anchor="start" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#2ca02c">114.9</text>
 <circle cx="503.2" cy="64.6" r="3.2" fill="#2ca02c" stroke="#ffffff" stroke-width="1"/>
-<text x="503.2" y="57.6" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#2ca02c">113.1</text>
+<text x="503.2" y="54.6" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#2ca02c">113.1</text>
 <circle cx="581.5" cy="70.8" r="3.2" fill="#2ca02c" stroke="#ffffff" stroke-width="1"/>
-<text x="581.5" y="63.8" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#2ca02c">108.8</text>
+<text x="581.5" y="60.8" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#2ca02c">108.8</text>
 <circle cx="659.8" cy="83.0" r="3.2" fill="#2ca02c" stroke="#ffffff" stroke-width="1"/>
-<text x="659.8" y="76.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#2ca02c">100.2</text>
+<text x="659.8" y="73.0" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#2ca02c">100.2</text>
 <circle cx="738.0" cy="100.7" r="3.2" fill="#2ca02c" stroke="#ffffff" stroke-width="1"/>
-<text x="742.0" y="93.7" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="600" fill="#2ca02c">87.8</text>
+<text x="742.0" y="90.7" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="600" fill="#2ca02c">87.8</text>
 </svg>

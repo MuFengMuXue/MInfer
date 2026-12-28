@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 project(MInfer LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)

@@ -25,6 +25,9 @@ struct Model::Impl {
             : prefix(options.prefix_slots, per_slot_pinned, boundary, options.prefix_messages) {}
     };
     std::unique_ptr<Cached> cached;
+    // Keep one benchmark runner resident so warmup builds decode graphs and
+    // later timed runs reuse them instead of paying capture cost per call.
+    std::unique_ptr<engine::RunStorage> bench_run;
     std::atomic_flag busy{};
 
     void acquire() {

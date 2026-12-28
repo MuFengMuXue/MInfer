@@ -72,9 +72,10 @@ void benchmark(minfer::Model &model, std::span<const uint32_t> tokens, unsigned 
 int bench(int argc, char **argv) {
     constexpr auto usage =
         "minfer bench --model MODEL.gguf [--ple TABLE.gguf] [--file PATH | --text TEXT]\n"
-        "  [--tokens N] [--context N] [--batch N] [--host-link]\n"
+        "  [--tokens N] [--predict N] [--context N] [--batch N] [--host-link]\n"
         "  [--warmup N] [--repeat N] [--prefix-slots N [--prefix-messages]]\n"
-        "Without --file or --text, --tokens defaults to 512 synthetic prompt tokens.\n";
+        "Without --file or --text, --tokens defaults to 512 synthetic prompt tokens.\n"
+        "--predict is the total number of generated tokens (default 16; decode counts N-1 steps).\n";
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << usage;
         return 0;
@@ -84,7 +85,7 @@ int bench(int argc, char **argv) {
     minfer::PlanOptions options;
     unsigned limit = 0;
     bool has_limit = false;
-    constexpr unsigned generated_tokens = 16;
+    unsigned generated_tokens = 16;
     unsigned warmup = 1, repeat = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
@@ -108,6 +109,10 @@ int bench(int argc, char **argv) {
         } else if (key == "--tokens") {
             limit = positive_number(value);
             has_limit = true;
+        } else if (key == "--predict") {
+            generated_tokens = positive_number(value);
+            if (generated_tokens < 2)
+                throw std::invalid_argument("--predict must be at least 2");
         } else if (key == "--warmup") {
             warmup = value == "0" ? 0 : positive_number(value);
         } else if (key == "--repeat") {

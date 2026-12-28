@@ -55,6 +55,7 @@ std::vector<uint32_t> Model::tokenize_chat_end() const {
 void Model::clear_prefix_cache() {
     Impl::Access guard(*impl);
     impl->cached.reset();
+    impl->bench_run.reset();
 }
 
 double Perplexity::value() const {
@@ -123,7 +124,7 @@ Benchmark Model::benchmark(std::span<const uint32_t> prompt, unsigned predict) {
         throw std::invalid_argument("benchmark needs at least two generated tokens within context");
     Benchmark result;
     result.generated.reserve(predict);
-    impl->inference(predict - 1, [&](auto &run, engine::PrefixCache *cache) {
+    auto measure = [&](auto &run, engine::PrefixCache *cache) {
         for (int r : {0, 1})
             result.device_bytes[r] = impl->budget.weights[r] + run.device_bytes();
         result.pinned_bytes = impl->budget.pinned;
@@ -144,7 +145,26 @@ Benchmark Model::benchmark(std::span<const uint32_t> prompt, unsigned predict) {
         result.first_ms = std::chrono::duration<double, std::milli>(first - start).count();
         result.prefill_tps = prompt.size() / std::chrono::duration<double>(ready - start).count();
         result.decode_tps = (predict - 1) / std::chrono::duration<double>(end - first).count();
-    });
+    };
+    if (options.prefix_slots) {
+        impl->inference(predict - 1, measure);
+        return result;
+    }
+    Impl::Access guard(*impl);
+    if (!impl->bench_run) {
+        PlanOptions single = options;
+        single.parallel = 1;
+        impl->bench_run = std::make_unique<engine::RunStorage>();
+        // A stable benchmark should exercise the same decode graph path as
+        // long-running generation; warmup builds the graphs, timed runs reuse.
+        impl->bench_run->hybrid.emplace(
+            impl->weights,
+            model::configure_hybrid(impl->plan.arch, impl->plan.meta, single.context, single.batch),
+            single.context, single.batch, 0, 1);
+    }
+    auto &run = *impl->bench_run->hybrid;
+    run.session().resume(std::span<const char>{}, std::span<const uint32_t>{});
+    measure(run, nullptr);
     return result;
 }
 

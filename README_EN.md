@@ -1,0 +1,61 @@
+# MInfer
+
+[简体中文](README.md) | English
+
+## Introduction
+
+MInfer is an experimental inference engine developed for two AMD Instinct MI50 GPUs (16 GiB, gfx906). It is implemented in C++23 and HIP, runs GGUF models with two-GPU tensor parallelism (TP2), and provides both an interactive CLI chat mode and an OpenAI Chat Completions-compatible API with streaming and non-streaming responses.
+
+## Quick Start
+
+### Build and check the environment
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/minfer doctor
+```
+
+### Start the server
+
+```bash
+./build/minfer serve --model "path/to/model" --alias local \
+  --context 8192 --batch 4096 --host 127.0.0.1 --port 1145
+```
+
+*Note: if the model has a PLE vocabulary, pass it with `--ple "path/to/ple"`.*
+
+## Benchmarks
+
+Test environment: dual AMD Instinct MI50 (16 GiB, gfx906, 150 W), ROCm 7.14, TP2 P2P, 32 GiB system RAM.
+
+### Qwen4-35B-A3B (IQ4_NL main weights + Q8_0 PLE)
+
+![Qwen4-35B-A3B context scaling benchmark](assets/bench-release-qwen4.svg)
+
+### Qwen3.5-9B · IQ4_NL
+
+![Qwen3.5-9B IQ4_NL context scaling benchmark](assets/bench-release-qwen35-iq4.svg)
+
+### Qwen3.5-9B · Q8_0
+
+![Qwen3.5-9B Q8_0 context scaling benchmark](assets/bench-release-qwen35-q8.svg)
+
+## Limitations
+
+- Only dual-GPU configurations are supported. When P2P is unavailable, MInfer falls back to host-memory staging, which reduces performance.
+- Supported quantized weight formats are currently IQ4_NL and Q8_0.
+- Only text inference is supported.
+
+## Roadmap
+
+- [ ] Add support for more models
+- [ ] Multi-token prediction (MTP)
+- [ ] Q4_0 and IQ4_XS quantized weights
+- [ ] Image input support
+
+## License
+
+This project is released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Based on MIT terms, this license grants no rights to Anthropic, PBC or its affiliates to use, copy, train on, evaluate, or otherwise deal in the Work. See [LICENSE](LICENSE) for the complete terms.
+
+Third-party dependencies `cpp-httplib` and `nlohmann/json` remain under their own MIT licenses, located at `third_party/cpp-httplib/LICENSE` and `third_party/nlohmann/LICENSE`.

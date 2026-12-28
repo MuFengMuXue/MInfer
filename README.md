@@ -1,5 +1,7 @@
 # MInfer
 
+[English](README_EN.md) | 简体中文
+
 ## 项目简介
 
 MInfer 是为两张 AMD Instinct MI50（16 GiB，gfx906）开发的实验性推理引擎。使用 C++23 和 HIP 实现，通过双卡张量并行（TP2）运行 GGUF 模型，支持命令行对话和兼容 OpenAI Chat Completions 的流式、非流式接口。

@@ -102,6 +102,10 @@ struct ExpertTile {
     static constexpr unsigned wide_columns = 8;
     static constexpr unsigned long_columns = 16;
     unsigned first, count; // count == 0 for padding
+
+    // Only the sorted IQ4 path packs the expert into the high byte of first.
+    static constexpr unsigned expert_shift = 24;
+    static constexpr unsigned slot_mask = (1u << expert_shift) - 1;
 };
 
 // Each active expert needs one slot for its first tile and at least
@@ -143,11 +147,12 @@ inline constexpr unsigned repack_min_routes = 32;
 bool repacked_moe_gate_supported(const Binding &gate, const Binding &up, unsigned experts,
                                  unsigned tokens, unsigned slots, unsigned repeat,
                                  const ExpertTile *tiles, Activations input, Activations hidden);
+// Both stages must agree on sorted: packed tiles and expert-ordered hidden rows.
 hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activations input,
                                    Activations hidden, const unsigned *ids, const unsigned *order,
                                    unsigned experts, unsigned slots, unsigned repeat,
                                    const ExpertTile *tiles, unsigned tokens, hipStream_t stream,
-                                   bool split_tail);
+                                   bool split_tail, bool sorted = false);
 bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slots,
                              Activations hidden);
 // For 64-slot tiles, first computes the lower output half and all tail
@@ -156,7 +161,8 @@ enum class DownPass { full, first, second };
 hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, float *output,
                                    const unsigned *ids, const unsigned *order, unsigned experts,
                                    unsigned slots, const ExpertTile *tiles, hipStream_t stream,
-                                   bool split_tail = false, DownPass pass = DownPass::full);
+                                   bool split_tail = false, DownPass pass = DownPass::full,
+                                   bool sorted = false);
 
 // Expert matrices are stacked by row. order permutes token-major slots by expert.
 // Each input row serves repeat consecutive slots. Results retain their original slots.

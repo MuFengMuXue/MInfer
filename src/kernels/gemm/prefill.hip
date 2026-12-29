@@ -338,6 +338,15 @@ static hipError_t dispatch_repacked(const Binding &w, Activations tmp, float *ou
                         return 64;
                     throw std::invalid_argument("MINFER_Q8_PREFILL_ROWS must be 48 or 64");
                 }();
+                // A 96-token tile keeps the fused BF16 peer write and needs
+                // no transpose workspace. Respect explicit row overrides.
+                if constexpr (Mirror && Bf16) {
+                    if (!forced_rows && l.k == 2048 && l.rows == 2048 &&
+                        (tokens == 2048 || tokens == 4096)) {
+                        launch_repacked<T, 32, 3, 8, true, true>(w, tmp, out, peer, tokens, stream);
+                        return;
+                    }
+                }
                 constexpr unsigned cus = 60;
                 const uint64_t cols = (tokens + 127) / 128;
                 const uint64_t waves64 =
@@ -446,15 +455,27 @@ hipError_t matmul_repacked_mixer(const Binding &w, Activations x, Activations lo
     // Switch to 32-token tiles while the 128-token grid is still small.
     const bool starved = tokens < 128 || (tokens <= 512 && row_tiles <= 32) ||
                          (tokens <= 1024 && row_tiles <= 5);
+    // On 60 CUs the five row tiles fit twelve token tiles per round.
+    // Shorten the K=8192 workgroups only if the grid needs no extra round.
+    constexpr unsigned cus = 60;
+    const auto rounds = [&](unsigned cols) { return (cols * row_tiles + cus - 1) / cus; };
+    const unsigned cols96 = (tokens + 95) / 96;
+    const unsigned cols128 = (tokens + 127) / 128;
+    const bool use96 = l.k == 8192 && low_width == 256 && groups == 4 &&
+                       rounds(cols96) == rounds(cols128);
     auto launch = [&]<Type T>() {
         if (starved) {
             const unsigned cols = (tokens + 31) / 32;
             repacked::dense_gemm<T, 32, 1, 8, false, false, true><<<dim3(row_tiles, cols), dim3(32, 8), 0, stream>>>(
                 row, x.values, x.scales, nullptr, nullptr, tokens, low_out, injection, low_width,
                 groups);
+        } else if (use96) {
+            repacked::dense_gemm<T, 32, 3, 8, false, false, true>
+                <<<dim3(row_tiles, cols96), dim3(32, 8), 0, stream>>>(
+                    row, x.values, x.scales, nullptr, nullptr, tokens, low_out, injection, low_width,
+                    groups);
         } else {
-            const unsigned cols = (tokens + 127) / 128;
-            repacked::dense_gemm<T, 64, 2, 4, false, false, true><<<dim3(row_tiles, cols), dim3(64, 4), 0, stream>>>(
+            repacked::dense_gemm<T, 64, 2, 4, false, false, true><<<dim3(row_tiles, cols128), dim3(64, 4), 0, stream>>>(
                 row, x.values, x.scales, nullptr, nullptr, tokens, low_out, injection, low_width,
                 groups);
         }
@@ -625,7 +646,7 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
                                    Activations hidden, const unsigned *ids, const unsigned *order,
                                    unsigned experts, unsigned slots, unsigned repeat,
                                    const ExpertTile *tiles, unsigned tokens, hipStream_t stream,
-                                   bool split_tail) {
+                                   bool split_tail, bool sorted) {
     if (!ids || !order || !repacked_moe_gate_supported(gate, up, experts, tokens, slots, repeat,
                                                        tiles, input, hidden))
         return hipErrorNotSupported;
@@ -638,21 +659,24 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
                             unsigned(bl.rows), unsigned(bl.k / 32), size_t(bl.payload_stride)};
     const unsigned rows = expert_rows / 64;
     const unsigned columns = repacked_tile_columns(slots, experts);
+    if (sorted && (a.type != Type::iq4 || columns != 64 || !split_tail ||
+                   experts > 256 || slots > ExpertTile::slot_mask))
+        return hipErrorInvalidValue;
     const unsigned cap_a = repacked_tile_a_capacity(slots, experts, columns);
     const ExpertTile *table_a = tiles;
     const ExpertTile *table_b = tiles + cap_a;
     const ExpertTile *table_c = tiles + cap_a + experts;
-    auto launch = [&]<Type T>() {
+    auto launch = [&]<Type T, bool Sorted = false>() {
         const unsigned small_rows = expert_rows / 32;
         if (columns == 64) {
-            repacked::moe_gate_up128<T><<<dim3(rows, cap_a), 256, 0, stream>>>(
+            repacked::moe_gate_up128<T, Sorted><<<dim3(rows, cap_a), 256, 0, stream>>>(
                 gw, uw, input.values, input.scales, ids, order, table_a, hidden, repeat,
                 expert_rows, tokens);
-            repacked::moe_gate_up64<T, 32, 2><<<dim3(small_rows, experts), 256, 0, stream>>>(
+            repacked::moe_gate_up64<T, 32, 2, false, Sorted><<<dim3(small_rows, experts), 256, 0, stream>>>(
                 gw, uw, input.values, input.scales, ids, order, table_b, hidden, repeat,
                 expert_rows, tokens);
             if (T == Type::iq4 && split_tail) {
-                repacked::moe_gate_up64<T, 16, 3, true><<<dim3(small_rows, experts), 256, 0, stream>>>(
+                repacked::moe_gate_up64<T, 16, 3, true, Sorted><<<dim3(small_rows, experts), 256, 0, stream>>>(
                     gw, uw, input.values, input.scales, ids, order, table_c, hidden, repeat,
                     expert_rows, tokens);
             } else {
@@ -679,6 +703,8 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
     };
     if (a.type == Type::q8)
         return launch.template operator()<Type::q8>();
+    if (sorted)
+        return launch.template operator()<Type::iq4, true>();
     return launch.template operator()<Type::iq4>();
 }
 bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slots,
@@ -708,7 +734,7 @@ bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slo
 hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, float *output,
                                    const unsigned *ids, const unsigned *order, unsigned experts,
                                    unsigned slots, const ExpertTile *tiles, hipStream_t stream,
-                                   bool split_tail, DownPass pass) {
+                                   bool split_tail, DownPass pass, bool sorted) {
     if (!ids || !order || !tiles || !output ||
         reinterpret_cast<uintptr_t>(output) % alignof(float4) ||
         !down_repacked_supported(down, experts, slots, hidden))
@@ -730,20 +756,23 @@ hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, floa
             output += rows;
         }
     }
+    if (sorted && (l.type != Type::iq4 || columns != 64 || !split_tail ||
+                   experts > 256 || slots > ExpertTile::slot_mask))
+        return hipErrorInvalidValue;
     const unsigned cap_a = repacked_tile_a_capacity(slots, experts, columns);
     const ExpertTile *table_a = tiles;
     const ExpertTile *table_b = tiles + cap_a;
     const ExpertTile *table_c = tiles + cap_a + experts;
-    auto launch = [&]<Type T>() {
+    auto launch = [&]<Type T, bool Sorted = false>() {
         if (columns == 64) {
-            repacked::moe_down128<T><<<dim3(rows / 128, cap_a), 256, 0, stream>>>(
+            repacked::moe_down128<T, Sorted><<<dim3(rows / 128, cap_a), 256, 0, stream>>>(
                 wrow, hidden.values, hidden.scales, ids, order, table_a, output, expert_rows);
             if (pass == DownPass::second)
                 return hipGetLastError();
-            repacked::moe_down64<T, 32, 2><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
+            repacked::moe_down64<T, 32, 2, false, Sorted><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
                 wrow, hidden.values, hidden.scales, ids, order, table_b, output, expert_rows);
             if (T == Type::iq4 && split_tail) {
-                repacked::moe_down64<T, 16, 3, true><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
+                repacked::moe_down64<T, 16, 3, true, Sorted><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
                     wrow, hidden.values, hidden.scales, ids, order, table_c, output, expert_rows);
             } else {
                 repacked::moe_down64<T, 16, 3><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
@@ -764,6 +793,8 @@ hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, floa
     };
     if (l.type == Type::q8)
         return launch.template operator()<Type::q8>();
+    if (sorted)
+        return launch.template operator()<Type::iq4, true>();
     return launch.template operator()<Type::iq4>();
 }
 

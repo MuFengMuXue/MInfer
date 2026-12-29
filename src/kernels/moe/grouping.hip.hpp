@@ -93,7 +93,7 @@ __global__ void group_slots(const unsigned *ids, unsigned *order, unsigned slots
 }
 
 __global__ void build_repacked_tiles(const unsigned *offsets, unsigned experts, unsigned slots,
-                                     quant::ExpertTile *tiles) {
+                                     quant::ExpertTile *tiles, bool sorted) {
     const unsigned columns = quant::repacked_tile_columns(slots, experts);
     const unsigned cap_a = quant::repacked_tile_a_capacity(slots, experts, columns);
     const unsigned total = quant::repacked_tile_capacity(slots, experts);
@@ -113,13 +113,14 @@ __global__ void build_repacked_tiles(const unsigned *offsets, unsigned experts, 
     // The scan barrier also completes padding writes before any tile is populated.
     const Scan before = block_exclusive_prefix(packed);
     const unsigned first = before & 0xffff;
+    const unsigned base = sorted ? (e << quant::ExpertTile::expert_shift) | start : start;
     for (unsigned j = 0; j < full; ++j)
-        tiles[first + j] = {start + j * columns, columns};
+        tiles[first + j] = {base + j * columns, columns};
     if (rem) {
         const unsigned index = large ? first + full
                              : small ? cap_a + experts + unsigned(before >> 32)
                                      : cap_a + unsigned((before >> 16) & 0xffff);
-        tiles[index] = {start + full * columns, rem};
+        tiles[index] = {base + full * columns, rem};
     }
 }
 

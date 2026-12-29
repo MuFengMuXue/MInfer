@@ -346,8 +346,24 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
                 return status;
         }
     }
+    const char *tail = repacked_gate ? std::getenv("MINFER_MOE_TAIL8") : nullptr;
+    const bool split_tail = !tail || std::string_view(tail) == "1";
+    static const bool repack_down = [] {
+        const char *env = std::getenv("MINFER_MOE_DOWN_REPACK");
+        return !env || std::string_view(env) != "0";
+    }();
+    // Decide before building tiles: a generic Down cannot consume sorted hidden rows.
+    const bool sorted = repacked_gate && repack_down && split_tail && experts == 256 &&
+        slots <= quant::ExpertTile::slot_mask && quant::repacked_tile_columns(slots, experts) == 64 &&
+        w.routed.gate.layout.type == quant::Type::iq4 && w.routed.gate.layout.k == 2048 &&
+        w.routed.gate.layout.rows == size_t(experts) * 256 &&
+        down.layout.type == quant::Type::iq4 && down.layout.k == 256 &&
+        down.layout.rows == size_t(experts) * 2048 && tmp.partial &&
+        reinterpret_cast<uintptr_t>(tmp.partial) % alignof(float4) == 0 &&
+        quant::down_repacked_supported(down, experts, slots, tmp.ffn.hidden);
     if (repacked_gate) {
-        build_repacked_tiles<<<1, threads, 0, stream>>>(tmp.offsets, experts, slots, tmp.repacked_tiles);
+        build_repacked_tiles<<<1, threads, 0, stream>>>(
+            tmp.offsets, experts, slots, tmp.repacked_tiles, sorted);
         status = hipGetLastError();
         if (status != hipSuccess)
             return status;
@@ -458,21 +474,15 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
         return hipGetLastError();
     }
     if (repacked_gate) {
-        const char *tail = std::getenv("MINFER_MOE_TAIL8");
-        const bool split_tail = !tail || std::string_view(tail) == "1";
         status = quant::grouped_swiglu_repacked(w.routed.gate, w.routed.up, tmp.repacked_input,
                                                 tmp.ffn.hidden, tmp.ids, tmp.order, experts, slots,
-                                                top_k, tmp.repacked_tiles, tokens, stream, split_tail);
+                                                top_k, tmp.repacked_tiles, tokens, stream, split_tail, sorted);
         if (status != hipSuccess)
             return status;
-        static const bool repack_down = [] {
-            const char *env = std::getenv("MINFER_MOE_DOWN_REPACK");
-            return !env || std::string_view(env) != "0";
-        }();
         auto project_down = [&](quant::DownPass pass) {
             return quant::grouped_matmul_repacked(down, tmp.ffn.hidden, tmp.partial,
                                                   tmp.ids, tmp.order, experts, slots,
-                                                  tmp.repacked_tiles, stream, split_tail, pass);
+                                                  tmp.repacked_tiles, stream, split_tail, pass, sorted);
         };
         const bool publish_half = repack_down && overlap && peer_bf16 &&
             down.layout.type == quant::Type::iq4 && down.layout.k == 256 &&
@@ -509,7 +519,7 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
             pending.stream = nullptr;
             return hipSuccess;
         }
-        if (!repack_down || status == hipErrorNotSupported)
+        if (!repack_down || (!sorted && status == hipErrorNotSupported))
             status = ffn::apply_down(w.routed, tmp.ffn, tmp.partial, tokens, stream, &down_routes,
                                      tmp.wide_down_tiles);
     } else {

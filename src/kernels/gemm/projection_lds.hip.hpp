@@ -7,24 +7,31 @@ namespace minfer {
 namespace detail {
 // Eight waves share a 16-row x 16-token tile. The two 64-wide K
 // steps preserve both the lane-local FMA order and the wave reduction.
-template <unsigned Width, unsigned Rows>
+template <unsigned Width, unsigned Rows, bool Vector>
 __global__ void project_lds_f32(const float *__restrict__ weights, const float *__restrict__ input,
                            float *output) {
     static_assert(Width % 128 == 0 && Rows % 16 == 0);
-    __shared__ float panel[32][128];
+    __shared__ alignas(16) float panel[32][128];
     const unsigned tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
     const unsigned row = (wave % 4) * 4, token = (wave / 4) * 8;
     const unsigned first_row = blockIdx.x * 16, first_token = blockIdx.y * 16;
     float sums[8][4]{};
 #pragma unroll 1
     for (unsigned base = 0; base < Width; base += 128) {
-        // Each pair of waves stages one row at a time. The second half
-        // of the panel holds activations, shared by four waves.
+        if constexpr (Vector) {
+            // Each half-wave stages one complete row of each plane.
+            const unsigned r = tid / 32, v = tid % 32;
+            const auto *w = weights + (first_row + r) * Width + base;
+            const auto *x = input + (first_token + r) * Width + base;
+            reinterpret_cast<float4 *>(panel[r])[v] = reinterpret_cast<const float4 *>(w)[v];
+            reinterpret_cast<float4 *>(panel[16 + r])[v] = reinterpret_cast<const float4 *>(x)[v];
+        } else {
 #pragma unroll
-        for (unsigned i = 0; i < 16; i += 4) {
-            const unsigned r = i + tid / 128, k = tid % 128;
-            panel[r][k] = weights[(first_row + r) * Width + base + k];
-            panel[16 + r][k] = input[(first_token + r) * Width + base + k];
+            for (unsigned i = 0; i < 16; i += 4) {
+                const unsigned r = i + tid / 128, k = tid % 128;
+                panel[r][k] = weights[(first_row + r) * Width + base + k];
+                panel[16 + r][k] = input[(first_token + r) * Width + base + k];
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -69,8 +76,13 @@ hipError_t project_lds(const quant::Binding &matrix, const float *input, float *
         reinterpret_cast<uintptr_t>(matrix.payload) % alignof(float) ||
         reinterpret_cast<uintptr_t>(output) % alignof(float4))
         return project(matrix, input, output, tokens, stream);
-    detail::project_lds_f32<Width, Rows><<<dim3(Rows / 16, tokens / 16), 512, 0, stream>>>(
-        reinterpret_cast<const float *>(matrix.payload), input, output);
+    const auto *weights = reinterpret_cast<const float *>(matrix.payload);
+    const dim3 grid(Rows / 16, tokens / 16);
+    if ((reinterpret_cast<uintptr_t>(weights) | reinterpret_cast<uintptr_t>(input)) %
+            alignof(float4) == 0)
+        detail::project_lds_f32<Width, Rows, true><<<grid, 512, 0, stream>>>(weights, input, output);
+    else
+        detail::project_lds_f32<Width, Rows, false><<<grid, 512, 0, stream>>>(weights, input, output);
     return hipGetLastError();
 }
 } // namespace minfer

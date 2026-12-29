@@ -199,7 +199,8 @@ __global__ __launch_bounds__(lanes, 1) void scan_columns(
 template <int CTRL>
 __device__ __forceinline__ float gdn_dpp(float x) {
     const int v = __float_as_int(x);
-    return __int_as_float(__builtin_amdgcn_update_dpp(v, v, CTRL, 0xF, 0xF, false));
+    // All lanes participate. A move lets LLVM fold the shuffle into v_add_f32_dpp.
+    return __int_as_float(__builtin_amdgcn_mov_dpp(v, CTRL, 0xF, 0xF, true));
 }
 template <unsigned N>
 __device__ __forceinline__ float gdn_pairwise_sum(float (&p)[N]) {
@@ -211,26 +212,31 @@ __device__ __forceinline__ float gdn_pairwise_sum(float (&p)[N]) {
     }
     return p[0];
 }
-__device__ __forceinline__ float gdn_group_sum8(float x) {
+template <unsigned LPC>
+__device__ __forceinline__ float gdn_group_sum(float x) {
     x += gdn_dpp<0xB1>(x); // XOR 1
     x += gdn_dpp<0x4E>(x); // XOR 2
     // Each quartet now has identical sums. Mirroring eight lanes picks
     // the other quartet in one instruction without changing the sum order.
     x += gdn_dpp<0x141>(x); // ROW_HALF_MIRROR
+    if constexpr (LPC == 16)
+        x += gdn_dpp<0x140>(x); // ROW_MIRROR combines the two octets.
     return x;
 }
 #endif
 
-// Eight lanes share a column. All lanes compute each output, so lane i
-// keeps step i and the group stores the tile in one instruction.
+// With 16 lanes each lane owns half the adjacent pairs of the 8-lane layout.
+// The first DPP add replaces the last local pairwise add, preserving the tree.
+// The first eight lanes each keep one step for a single batched output store.
 template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8>
 __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
     float *core, unsigned tokens, unsigned channels) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    static_assert(Parts == LPC && LPC == 8 && (COLS == 8 || COLS == 16 || COLS == 32));
-    constexpr unsigned TT = LPC;
-    constexpr unsigned B = width / LPC / 2; // 8 row pairs per lane half
+    static_assert(Parts == 8 && ((LPC == 8 && (COLS == 8 || COLS == 32)) ||
+                                 (LPC == 16 && COLS == 16)));
+    constexpr unsigned TT = 8;
+    constexpr unsigned B = width / LPC / 2; // row pairs per lane
     constexpr unsigned B4 = B / 4;
     constexpr unsigned HI4 = width / 8;
     const unsigned tid = threadIdx.x;
@@ -266,7 +272,7 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     };
 
     constexpr unsigned lanes_per_tile = COLS * LPC;
-    static_assert(TT == LPC && (TT * (width / 4)) % lanes_per_tile == 0);
+    static_assert((TT * (width / 4)) % lanes_per_tile == 0);
     constexpr unsigned loads = TT * (width / 4) / lanes_per_tile;
     struct Pending {
         float4 q[loads], k[loads];
@@ -310,7 +316,8 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
             tile.q[tt][li] = next.q[j];
             tile.k[tt][li] = next.k[j];
         }
-        tile.v[tid / COLS][tid % COLS] = next.v;
+        if (tid < TT * COLS)
+            tile.v[tid / COLS][tid % COLS] = next.v;
         if (tid < TT) {
             tile.beta[tid] = next.beta;
             tile.decay[tid] = next.decay;
@@ -339,7 +346,7 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
                 p[4 * j + 2] = __fmaf_rn(state[B + 4 * j + 2], khi.z, p[4 * j + 2]);
                 p[4 * j + 3] = __fmaf_rn(state[B + 4 * j + 3], khi.w, p[4 * j + 3]);
             }
-            const float kv = gdn_group_sum8(gdn_pairwise_sum(p));
+            const float kv = gdn_group_sum<LPC>(gdn_pairwise_sum(p));
             const float dm = __fmaf_rn(-decay, kv, value);
             const float delta = __fmul_rn(dm, beta);
             float a[B];
@@ -382,7 +389,7 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
                 a[4 * j + 2] = __fmaf_rn(s6, qhi.z, a[4 * j + 2]);
                 a[4 * j + 3] = __fmaf_rn(s7, qhi.w, a[4 * j + 3]);
             }
-            const float attn = gdn_group_sum8(gdn_pairwise_sum(a));
+            const float attn = gdn_group_sum<LPC>(gdn_pairwise_sum(a));
             if (sub == tt)
                 result = attn;
         }

@@ -111,7 +111,7 @@ hipError_t apply(Shape s, Weights w, State state, const float *qkvz, const float
                     const unsigned cols = scan.colthread_columns;
                     const unsigned ct_blocks = s.values * width / cols;
                     if (cols == 16)
-                        scan_columns_ct<N, 8, 16><<<ct_blocks, 16 * 8, 0, stream>>>(
+                        scan_columns_ct<N, 16, 16><<<ct_blocks, 16 * 16, 0, stream>>>(
                             s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
                             s.channels());
                     else if (cols == 32)

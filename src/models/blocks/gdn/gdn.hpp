@@ -29,7 +29,7 @@ struct Scan {
     bool dual_prefill = false; // Two complete, ordered dot products per column, not a split sum.
     bool tile_conv = false;
     bool colthread = false;    // tiled LDS staging, DPP reductions, batched output stores
-    unsigned colthread_columns = 32;
+    unsigned colthread_columns = 16;
     DecodeUpdate decode = DecodeUpdate::ordered;
 
     std::size_t floats(Shape s, unsigned tokens) const {

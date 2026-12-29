@@ -196,19 +196,10 @@ __global__ __launch_bounds__(lanes, 1) void scan_columns(
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)
-template <int CTRL, int BANKS>
-__device__ __forceinline__ int gdn_dpp(int old, int v) {
-    return __builtin_amdgcn_update_dpp(old, v, CTRL, 0xF, BANKS, false);
-}
-template <int OFF>
-__device__ __forceinline__ float gdn_xor(float x) {
+template <int CTRL>
+__device__ __forceinline__ float gdn_dpp(float x) {
     const int v = __float_as_int(x);
-    if constexpr (OFF == 4)
-        return __int_as_float(gdn_dpp<0x114, 0xA>(gdn_dpp<0x104, 0x5>(v, v), v));
-    else if constexpr (OFF == 2)
-        return __int_as_float(gdn_dpp<0x4E, 0xF>(v, v));
-    else
-        return __int_as_float(gdn_dpp<0xB1, 0xF>(v, v));
+    return __int_as_float(__builtin_amdgcn_update_dpp(v, v, CTRL, 0xF, 0xF, false));
 }
 template <unsigned N>
 __device__ __forceinline__ float gdn_pairwise_sum(float (&p)[N]) {
@@ -221,23 +212,24 @@ __device__ __forceinline__ float gdn_pairwise_sum(float (&p)[N]) {
     return p[0];
 }
 __device__ __forceinline__ float gdn_group_sum8(float x) {
-    x += gdn_xor<1>(x);
-    x += gdn_xor<2>(x);
-    x += gdn_xor<4>(x);
+    x += gdn_dpp<0xB1>(x); // XOR 1
+    x += gdn_dpp<0x4E>(x); // XOR 2
+    // Each quartet now has identical sums. Mirroring eight lanes picks
+    // the other quartet in one instruction without changing the sum order.
+    x += gdn_dpp<0x141>(x); // ROW_HALF_MIRROR
     return x;
 }
 #endif
 
-// Reference-style column-thread scan: 8 lanes per column, 8 to 32 columns per
-// block, Q/K/V staged 8 tokens at a time, DPP group reductions and the
-// previous token's output reduction overlapped with the current token.
+// Eight lanes share a column. All lanes compute each output, so lane i
+// keeps step i and the group stores the tile in one instruction.
 template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8>
 __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
     float *core, unsigned tokens, unsigned channels) {
 #if defined(__HIP_DEVICE_COMPILE__)
     static_assert(Parts == LPC && LPC == 8 && (COLS == 8 || COLS == 16 || COLS == 32));
-    constexpr unsigned TT = 8;
+    constexpr unsigned TT = LPC;
     constexpr unsigned B = width / LPC / 2; // 8 row pairs per lane half
     constexpr unsigned B4 = B / 4;
     constexpr unsigned HI4 = width / 8;
@@ -305,7 +297,6 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         return next;
     };
 
-    float attn_lane = 0.f;
     // Keep the next global reads in registers until the current tile is consumed.
     // Alternating LDS buffers lets one barrier publish stores and retire prior reads.
     Pending next = fetch(0);
@@ -328,12 +319,9 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         if (t0 + TT < tokens)
             next = fetch(t0 + TT);
         const unsigned nt = min(TT, tokens - t0);
+        float result = 0.f;
 #pragma unroll
         for (unsigned tt = 0; tt < nt; ++tt) {
-            const unsigned t = t0 + tt;
-            const float attn = gdn_group_sum8(attn_lane);
-            if (t && sub == 0)
-                core[size_t(t - 1) * s.values * width + col] = attn * scale;
             const float decay = tile.decay[tt];
             const float beta = tile.beta[tt];
             const float value = tile.v[tt][col_local];
@@ -394,12 +382,13 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
                 a[4 * j + 2] = __fmaf_rn(s6, qhi.z, a[4 * j + 2]);
                 a[4 * j + 3] = __fmaf_rn(s7, qhi.w, a[4 * j + 3]);
             }
-            attn_lane = gdn_pairwise_sum(a);
+            const float attn = gdn_group_sum8(gdn_pairwise_sum(a));
+            if (sub == tt)
+                result = attn;
         }
+        if (sub < nt)
+            core[size_t(t0 + sub) * s.values * width + col] = result * scale;
     }
-    const float attn = gdn_group_sum8(attn_lane);
-    if (sub == 0)
-        core[size_t(tokens - 1) * s.values * width + col] = attn * scale;
 #pragma unroll
     for (unsigned j = 0; j < B; ++j) {
         matrix[(h * width + sub * B + j) * width + col_w] = state[j];

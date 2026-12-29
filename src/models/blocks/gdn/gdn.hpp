@@ -28,7 +28,7 @@ struct Scan {
     bool prepare_prefill = false;
     bool dual_prefill = false; // Two complete, ordered dot products per column, not a split sum.
     bool tile_conv = false;
-    bool colthread = false;    // tiled LDS staging, DPP reductions, pipelined output sum
+    bool colthread = false;    // tiled LDS staging, DPP reductions, batched output stores
     unsigned colthread_columns = 32;
     DecodeUpdate decode = DecodeUpdate::ordered;
 

@@ -124,8 +124,10 @@ void up_mixed(const char *__restrict__ weights, size_t stride,
     const unsigned col = tid / 4, k = tid % 4;
     using Packed = typename QuantTraits<T>::Packed;
     // Each half-wave accumulates 16 rows for two sets of 32 tokens.
+    // Unroll both fixed loops so the next panel's loads can overlap
+    // the current dot products without staging all residuals in registers.
     float acc[2][16]{};
-#pragma unroll 1
+#pragma unroll
     for (unsigned p = 0; p < 2; ++p) {
         const unsigned i = (p * tokens + tok + col) * 4 + k;
         sm.panel.a[col].q[k] = reinterpret_cast<const Int8Block *>(x.values)[i];
@@ -138,7 +140,7 @@ void up_mixed(const char *__restrict__ weights, size_t stride,
             sm.panel.wd[k][col + 64 * j] = scales[row * 8 + p * 4 + k];
         }
         __syncthreads();
-#pragma unroll 1
+#pragma unroll
         for (int b = 0; b < 4; ++b) {
             const auto a0 = sm.panel.a[tx].q[b], a1 = sm.panel.a[tx + 32].q[b];
             const float d0 = sm.panel.ad[tx][b], d1 = sm.panel.ad[tx + 32][b];

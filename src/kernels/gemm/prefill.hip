@@ -442,7 +442,10 @@ hipError_t matmul_repacked_mixer(const Binding &w, Activations x, Activations lo
     const repacked::WRow row{w.payload, reinterpret_cast<const uint16_t *>(w.scales),
                              unsigned(l.rows), unsigned(l.k / 32), size_t(l.payload_stride)};
     const unsigned row_tiles = (unsigned(l.rows) + 63) / 64;
-    const bool starved = tokens < 128 || (tokens <= 512 && row_tiles <= 32);
+    // A narrow mixer can leave most CUs idle even above 512 tokens.
+    // Switch to 32-token tiles while the 128-token grid is still small.
+    const bool starved = tokens < 128 || (tokens <= 512 && row_tiles <= 32) ||
+                         (tokens <= 1024 && row_tiles <= 5);
     auto launch = [&]<Type T>() {
         if (starved) {
             const unsigned cols = (tokens + 31) / 32;

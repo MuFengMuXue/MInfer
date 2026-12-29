@@ -180,6 +180,34 @@ template <class T> struct Buffer {
     }
 };
 
+// Compare complete projections against the regular LDS kernel, including
+// the last K stripe where the scalar path must stop prefetching.
+void check_q8_prefill(unsigned rows, unsigned tokens) {
+    constexpr unsigned k = 2048;
+    const Sample s(Type::q8, rows, k, tokens, RowPolicy::automatic);
+    const size_t bytes = rows * k / 32 * format(Type::q8).bytes;
+    Buffer<char> data(s.packed.size()), scratch(bytes);
+    Buffer<float> input(s.x.size()), scales(s.scales.size()), output(tokens * rows);
+    Buffer<int8_t> values(s.x.size());
+    data.upload(s.packed);
+    input.upload(s.x);
+    const Binding w{s.l, data.ptr, data.ptr + s.l.scale_offset};
+    const Activations x{values.ptr, scales.ptr};
+    check(quantize_repacked(input.ptr, x, tokens, k, nullptr));
+    auto project = [&](size_t capacity) {
+        check(hipMemset(output.ptr, 0xff, tokens * rows * sizeof(float)));
+        check(matmul_repacked(w, x, output.ptr, tokens, nullptr, nullptr, false,
+                              {scratch.ptr, capacity}));
+        return output.read(tokens * rows);
+    };
+    const auto reference = project(0);
+    s.verify(reference);
+    const auto actual = project(bytes);
+    if (std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)))
+        throw std::runtime_error("Q8 prefill mismatch for " + std::to_string(rows) +
+                                 " rows and " + std::to_string(tokens) + " tokens");
+}
+
 constexpr unsigned rounds = 9;
 constexpr unsigned launches = 50;
 
@@ -297,6 +325,9 @@ int main(int argc, char **argv) {
         core::inspect_devices(0);
         for (int id : {0, 1}) {
             check(hipSetDevice(id));
+            for (unsigned rows : {4096u, 6144u})
+                for (unsigned tokens : {2048u, 4096u})
+                    check_q8_prefill(rows, tokens);
             for (auto type : {Type::iq4, Type::q8}) {
                 for (unsigned n : {1u, 2u, 5u})
                     bench(id, type, 131, 2080, n);

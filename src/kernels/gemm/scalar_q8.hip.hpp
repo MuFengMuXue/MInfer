@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/gemm/repacked.hip.hpp"
+#include "kernels/gemm/scalar_q8_gfx906.hip.hpp"
 
 namespace minfer::quant::repacked {
 // Transpose 16-byte pieces for coalesced lane-per-row reads. Keep the resident
@@ -22,18 +23,11 @@ __global__ void transpose_q8(WRow w, uint4 *payload, uint16_t *scales) {
         scales[group * w.blocks + (piece + y) * 64 + local + x] = d[x][y];
 }
 
-// A wave accumulates 64 rows by 32 tokens. Scalar activation loads are
-// shared by all lanes. Four waves reuse the same activation cache lines.
-__global__ __launch_bounds__(256, 2) void dense_q8_scalar(WRow w, const int8_t *__restrict__ x,
-                                                          const float *__restrict__ xs,
-                                                          float *__restrict__ out, unsigned tokens) {
+__device__ __forceinline__ void q8_scalar_hip(const WRow &w, const int8_t *x, const float *xs,
+                                             unsigned row, unsigned token, unsigned tokens,
+                                             float (&acc)[32]) {
     constexpr int T = 32;
     const unsigned lane = threadIdx.x % 64;
-    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
-    const unsigned row = (blockIdx.z * gridDim.x + blockIdx.x) * 256 + wave * 64 + lane;
-    const unsigned token = blockIdx.y * T;
-    float acc[T]{};
-
     using Word4 = int __attribute__((ext_vector_type(4)));
     using Word16 = int __attribute__((ext_vector_type(16)));
     using Scale2 = float __attribute__((ext_vector_type(2)));
@@ -103,6 +97,28 @@ __global__ __launch_bounds__(256, 2) void dense_q8_scalar(WRow w, const int8_t *
             }
         }
     }
+}
+
+// A wave accumulates 64 rows by 32 tokens. Scalar activation loads are
+// shared by all lanes. Four waves reuse the same activation cache lines.
+template <bool Scheduled>
+__global__ __launch_bounds__(256, 2) void dense_q8_scalar(
+    WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
+    float *__restrict__ out, unsigned tokens) {
+    constexpr int T = 32;
+    const unsigned lane = threadIdx.x % 64;
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const unsigned row = (blockIdx.z * gridDim.x + blockIdx.x) * 256 + wave * 64 + lane;
+    const unsigned token = blockIdx.y * T;
+    float acc[T]{};
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
+    if constexpr (Scheduled)
+        q8_gfx906(w, x, xs, row, token, tokens, acc);
+    else
+#endif
+        q8_scalar_hip(w, x, xs, row, token, tokens, acc);
+
 #pragma unroll
     for (int j = 0; j < T; j++)
         out[(token + j) * w.rows + row] = acc[j];

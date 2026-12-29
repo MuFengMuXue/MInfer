@@ -389,11 +389,16 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
     // On gfx906 only large, full tiles amortize the temporary weight transpose.
     // Restrict the path to measured local shapes. No extra resident allocation.
     const auto &l = w.layout;
-    if (!peer && l.type == Type::q8 && tokens == 4096 && l.k == 2048 &&
+    if (!peer && l.type == Type::q8 && (tokens == 2048 || tokens == 4096) && l.k == 2048 &&
         (l.rows == 4096 || l.rows == 6144) && workspace.size() >= l.rows * l.k * 34 / 32 &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
         reinterpret_cast<uintptr_t>(x.scales) % 8 == 0 && !std::getenv("MINFER_Q8_PREFILL_ROWS")) {
+        // Disabling the schedule restores the previous dispatch for both sizes.
+        const char *env = std::getenv("MINFER_Q8_PREFILL_ASM");
+        const bool scheduled = !env || std::string_view(env) != "0";
+        if (!scheduled && tokens == 2048)
+            return dispatch_repacked(w, x, out, tokens, stream, peer, peer_bf16);
         const unsigned rows = l.rows, blocks = l.k / 32;
         auto *payload = workspace.data();
         auto *scales = reinterpret_cast<uint16_t *>(payload + l.rows * l.k);
@@ -404,8 +409,13 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
         if (const auto error = hipGetLastError(); error != hipSuccess)
             return error;
         const repacked::WRow packed{payload, scales, rows, blocks, 0};
-        repacked::dense_q8_scalar<<<dim3(8, tokens / 32, rows / 2048), 256, 0, stream>>>(
-            packed, x.values, x.scales, out, tokens);
+        const dim3 grid(8, tokens / 32, rows / 2048);
+        if (scheduled)
+            repacked::dense_q8_scalar<true><<<grid, 256, 0, stream>>>(
+                packed, x.values, x.scales, out, tokens);
+        else
+            repacked::dense_q8_scalar<false><<<grid, 256, 0, stream>>>(
+                packed, x.values, x.scales, out, tokens);
         return hipGetLastError();
     }
     return dispatch_repacked(w, x, out, tokens, stream, peer, peer_bf16);

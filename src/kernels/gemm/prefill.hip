@@ -708,24 +708,38 @@ bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slo
 hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, float *output,
                                    const unsigned *ids, const unsigned *order, unsigned experts,
                                    unsigned slots, const ExpertTile *tiles, hipStream_t stream,
-                                   bool split_tail) {
+                                   bool split_tail, DownPass pass) {
     if (!ids || !order || !tiles || !output ||
         reinterpret_cast<uintptr_t>(output) % alignof(float4) ||
         !down_repacked_supported(down, experts, slots, hidden))
         return hipErrorNotSupported;
     const auto &l = down.layout;
     const unsigned expert_rows = unsigned(l.rows / experts);
-    const repacked::WRow wrow{down.payload, reinterpret_cast<const uint16_t *>(down.scales),
-                              unsigned(l.rows), unsigned(l.k / 32), size_t(l.payload_stride)};
+    repacked::WRow wrow{down.payload, reinterpret_cast<const uint16_t *>(down.scales),
+                        unsigned(l.rows), unsigned(l.k / 32), size_t(l.payload_stride)};
     const unsigned columns = repacked_tile_columns(slots, experts);
+    unsigned rows = expert_rows;
+    if (pass != DownPass::full) {
+        if (columns != 64 || expert_rows % 256)
+            return hipErrorNotSupported;
+        rows /= 2;
+        if (pass == DownPass::second) {
+            // Shift the column origin, keeping the full expert and slot strides.
+            wrow.payload += rows * wrow.stride;
+            wrow.scales += size_t(rows) * wrow.blocks;
+            output += rows;
+        }
+    }
     const unsigned cap_a = repacked_tile_a_capacity(slots, experts, columns);
     const ExpertTile *table_a = tiles;
     const ExpertTile *table_b = tiles + cap_a;
     const ExpertTile *table_c = tiles + cap_a + experts;
     auto launch = [&]<Type T>() {
         if (columns == 64) {
-            repacked::moe_down128<T><<<dim3(expert_rows / 128, cap_a), 256, 0, stream>>>(
+            repacked::moe_down128<T><<<dim3(rows / 128, cap_a), 256, 0, stream>>>(
                 wrow, hidden.values, hidden.scales, ids, order, table_a, output, expert_rows);
+            if (pass == DownPass::second)
+                return hipGetLastError();
             repacked::moe_down64<T, 32, 2><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
                 wrow, hidden.values, hidden.scales, ids, order, table_b, output, expert_rows);
             if (T == Type::iq4 && split_tail) {

@@ -150,10 +150,13 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
                                    bool split_tail);
 bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slots,
                              Activations hidden);
+// For 64-slot tiles, first computes the lower output half and all tail
+// tiles. Second completes only the upper half of the 64-slot tiles.
+enum class DownPass { full, first, second };
 hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, float *output,
                                    const unsigned *ids, const unsigned *order, unsigned experts,
                                    unsigned slots, const ExpertTile *tiles, hipStream_t stream,
-                                   bool split_tail = false);
+                                   bool split_tail = false, DownPass pass = DownPass::full);
 
 // Expert matrices are stacked by row. order permutes token-major slots by expert.
 // Each input row serves repeat consecutive slots. Results retain their original slots.

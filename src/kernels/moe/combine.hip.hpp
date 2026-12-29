@@ -142,10 +142,59 @@ __global__ __launch_bounds__(576) void decode_down_combine(
 }
 
 constexpr unsigned reduce_width = 2048, reduce_k = 8;
-// BF16 uses 1024 threads x 2 columns so each warp issues fully coalesced
+// Full-width BF16 uses 1024 threads x 2 columns so each warp issues fully coalesced
 // 8-byte partial loads, 8-byte local float2 stores and 4-byte peer stores.
 // FP32 keeps 512 threads x 4 columns with one 16-byte store per lane.
 template <bool Bf16> constexpr unsigned reduce_columns = Bf16 ? 2 : 4;
+
+// Four adjacent columns per lane for FP32 or a half-width BF16 publication.
+template <bool Bf16>
+__device__ __forceinline__ void reduce_four(const float *partial, const float *probability,
+                                            const float *logits, float *output, float *peer,
+                                            unsigned t) {
+    constexpr unsigned width = reduce_width, top_k = reduce_k;
+    constexpr unsigned columns = reduce_columns<false>;
+    static_assert(columns == 4);
+    const unsigned col = threadIdx.x * columns;
+    const unsigned i = t * width + col;
+    const float gate = logits ? 1.f / (1.f + expf(-logits[t])) : 1.f;
+    float4 acc{};
+#pragma unroll
+    for (unsigned k = 0; k < top_k; ++k) {
+        const unsigned slot = t * top_k + k;
+        const float p = probability[slot];
+        const auto *row =
+            reinterpret_cast<const float4 *>(partial + size_t(slot) * width + col);
+        const auto v = *row;
+        acc.x += p * v.x;
+        acc.y += p * v.y;
+        acc.z += p * v.z;
+        acc.w += p * v.w;
+    }
+    const auto *local = reinterpret_cast<const float4 *>(output + i);
+    const auto v = *local;
+    acc.x += v.x * gate;
+    acc.y += v.y * gate;
+    acc.z += v.z * gate;
+    acc.w += v.w * gate;
+    *reinterpret_cast<float4 *>(output + i) = acc;
+    if constexpr (Bf16) {
+        const unsigned xy = unsigned(pack_bf16(acc.x)) | (unsigned(pack_bf16(acc.y)) << 16);
+        const unsigned zw = unsigned(pack_bf16(acc.z)) | (unsigned(pack_bf16(acc.w)) << 16);
+        reinterpret_cast<uint2 *>(peer)[i / 4] = make_uint2(xy, zw);
+    } else {
+        *reinterpret_cast<float4 *>(peer + i) = acc;
+    }
+}
+
+// Bound the auxiliary grid so the other stream can dispatch Down concurrently.
+__global__ void reduce_shared_half(const float *__restrict__ partial,
+                                   const float *__restrict__ probability, const float *logits,
+                                   float *__restrict__ output, float *__restrict__ peer,
+                                   unsigned tokens) {
+    for (unsigned t = blockIdx.x; t < tokens; t += gridDim.x)
+        reduce_four<true>(partial, probability, logits, output, peer, t);
+}
 
 // One block owns a token. Down already restored token-major top-k order.
 // Shared Down writes directly to output, so each thread consumes its own
@@ -182,32 +231,7 @@ __global__ void reduce_shared(const float *__restrict__ partial,
             unsigned(pack_bf16(acc.x)) | (unsigned(pack_bf16(acc.y)) << 16);
         reinterpret_cast<unsigned *>(peer)[i / 2] = packed;
     } else {
-        constexpr unsigned columns = reduce_columns<false>;
-        static_assert(columns == 4);
-        const unsigned col = threadIdx.x * columns;
-        const unsigned i = t * width + col;
-        const float gate = logits ? 1.f / (1.f + expf(-logits[t])) : 1.f;
-        float4 acc{};
-#pragma unroll
-        for (unsigned k = 0; k < top_k; ++k) {
-            const unsigned slot = t * top_k + k;
-            const float p = probability[slot];
-            const auto *row =
-                reinterpret_cast<const float4 *>(partial + size_t(slot) * width + col);
-            const auto v = *row;
-            acc.x += p * v.x;
-            acc.y += p * v.y;
-            acc.z += p * v.z;
-            acc.w += p * v.w;
-        }
-        const auto *local = reinterpret_cast<const float4 *>(output + i);
-        const auto v = *local;
-        acc.x += v.x * gate;
-        acc.y += v.y * gate;
-        acc.z += v.z * gate;
-        acc.w += v.w * gate;
-        *reinterpret_cast<float4 *>(output + i) = acc;
-        *reinterpret_cast<float4 *>(peer + i) = acc;
+        reduce_four<false>(partial, probability, logits, output, peer, t);
     }
 }
 } // namespace

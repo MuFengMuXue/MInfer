@@ -469,10 +469,46 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
             const char *env = std::getenv("MINFER_MOE_DOWN_REPACK");
             return !env || std::string_view(env) != "0";
         }();
+        auto project_down = [&](quant::DownPass pass) {
+            return quant::grouped_matmul_repacked(down, tmp.ffn.hidden, tmp.partial,
+                                                  tmp.ids, tmp.order, experts, slots,
+                                                  tmp.repacked_tiles, stream, split_tail, pass);
+        };
+        const bool publish_half = repack_down && overlap && peer_bf16 &&
+            down.layout.type == quant::Type::iq4 && down.layout.k == 256 &&
+            down.layout.rows == size_t(width) * experts &&
+            quant::repacked_tile_columns(slots, experts) == 64;
         if (repack_down)
-            status = quant::grouped_matmul_repacked(w.routed.down, tmp.ffn.hidden, tmp.partial,
-                                                    tmp.ids, tmp.order, experts, slots,
-                                                    tmp.repacked_tiles, stream, split_tail);
+            status = project_down(publish_half ? quant::DownPass::first : quant::DownPass::full);
+        if (publish_half && status == hipSuccess) {
+            // Both halves consume shared Down. Join it before reusing the events.
+            // The first pass has also completed every 16/32-slot tail.
+            if ((status = hipStreamWaitEvent(stream, aux.done, 0)) != hipSuccess ||
+                (status = hipEventRecord(aux.ready, stream)) != hipSuccess ||
+                (status = hipStreamWaitEvent(aux.stream, aux.ready, 0)) != hipSuccess)
+                return status;
+            constexpr unsigned half_width = reduce_width / 2;
+            constexpr unsigned threads = half_width / 4;
+            // One group per MI50 CU leaves room for the second Down grid.
+            constexpr unsigned groups = 60;
+            const float *gate = gate_present ? tmp.shared_logits : nullptr;
+            reduce_shared_half<<<groups, threads, 0, aux.stream>>>(
+                tmp.partial, tmp.probability, gate, output, peer, tokens);
+            if ((status = hipGetLastError()) != hipSuccess ||
+                (status = hipEventRecord(aux.done, aux.stream)) != hipSuccess ||
+                (status = project_down(quant::DownPass::second)) != hipSuccess)
+                return status;
+            // peer is typed as float*, but holds two BF16 values per word.
+            reduce_shared_half<<<tokens, threads, 0, stream>>>(
+                tmp.partial + half_width, tmp.probability, gate, output + half_width,
+                peer + half_width / 2, tokens);
+            // Pair records the system-visible send on the main stream only.
+            if ((status = hipGetLastError()) != hipSuccess ||
+                (status = hipStreamWaitEvent(stream, aux.done, 0)) != hipSuccess)
+                return status;
+            pending.stream = nullptr;
+            return hipSuccess;
+        }
         if (!repack_down || status == hipErrorNotSupported)
             status = ffn::apply_down(w.routed, tmp.ffn, tmp.partial, tokens, stream, &down_routes,
                                      tmp.wide_down_tiles);

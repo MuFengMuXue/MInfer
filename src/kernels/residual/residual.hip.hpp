@@ -99,7 +99,8 @@ __global__ void inject(Groups s, const float *injection, const float *block, flo
 }
 
 // The four 32-row panels for one dimension tile belong to this block.
-// Regroup the 128 outputs in LDS before mixing so no full gate is written.
+// A half-wave owns 32 adjacent dimensions for eight tokens. Keep all four
+// gates for each (token, dimension) in the lane that mixes and quantizes it.
 template <quant::Type T, bool Recompute = false>
 __global__ __launch_bounds__(256, 2)
 void up_mixed(const char *__restrict__ weights, size_t stride,
@@ -109,66 +110,63 @@ void up_mixed(const char *__restrict__ weights, size_t stride,
               const float *__restrict__ weight = nullptr) {
     using quant::Int8Block;
     using quant::QuantTraits;
+    struct Halves {
+        uint4 lo, hi;
+    };
     struct Panel {
-        Int8Block w[128][4];
+        uint4 w[4][2][128];
         uint16_t wd[4][128];
-        struct { Int8Block q[4]; uint4 pad; } a[64];
+        Int8Block a[64][4];
         float ad[64][4];
     };
-    __shared__ union {
-        Panel panel;
-        float gate[64][128];
-    } sm;
+    __shared__ Panel sm;
     const unsigned tid = threadIdx.x, tx = tid % 32, ty = tid / 32;
     const unsigned dim = blockIdx.x * 32, tok = blockIdx.y * 64;
     const unsigned col = tid / 4, k = tid % 4;
     using Packed = typename QuantTraits<T>::Packed;
-    // Each half-wave accumulates 16 rows for two sets of 32 tokens.
-    // Unroll both fixed loops so the next panel's loads can overlap
-    // the current dot products without staging all residuals in registers.
-    float acc[2][16]{};
+    float acc[4][8]{};
 #pragma unroll
     for (unsigned p = 0; p < 2; ++p) {
         const unsigned i = (p * tokens + tok + col) * 4 + k;
-        sm.panel.a[col].q[k] = reinterpret_cast<const Int8Block *>(x.values)[i];
-        sm.panel.ad[col][k] = x.scales[i];
+        sm.a[col][k] = reinterpret_cast<const Int8Block *>(x.values)[i];
+        sm.ad[col][k] = x.scales[i];
 #pragma unroll
         for (unsigned j = 0; j < 2; ++j) {
             const unsigned row = dim + col % 32 + (col / 32 + j * 2) * 2048;
             const auto raw = reinterpret_cast<const Packed *>(weights + row * stride)[p * 4 + k];
-            sm.panel.w[col + 64 * j][k ^ (col >> 4)] = QuantTraits<T>::unpack(raw);
-            sm.panel.wd[k][col + 64 * j] = scales[row * 8 + p * 4 + k];
+            const auto halves = __builtin_bit_cast(Halves, QuantTraits<T>::unpack(raw));
+            sm.w[k][0][col + 64 * j] = halves.lo;
+            sm.w[k][1][col + 64 * j] = halves.hi;
+            sm.wd[k][col + 64 * j] = scales[row * 8 + p * 4 + k];
         }
         __syncthreads();
-#pragma unroll
+        // Reuse one activation across the four streams. Full K unrolling
+        // spills the accumulators on gfx906, so issue two K32 blocks at a time.
+#pragma unroll 2
         for (int b = 0; b < 4; ++b) {
-            const auto a0 = sm.panel.a[tx].q[b], a1 = sm.panel.a[tx + 32].q[b];
-            const float d0 = sm.panel.ad[tx][b], d1 = sm.panel.ad[tx + 32][b];
 #pragma unroll
-            for (int r = 0; r < 16; ++r) {
-                const unsigned row = ty * 16 + r;
-                const auto w = sm.panel.w[row][b ^ (ty & 3)];
-                const float d = quant::fp16(sm.panel.wd[b][row]);
-                acc[0][r] += quant::dot32(w, a0) * (d * d0);
-                acc[1][r] += quant::dot32(w, a1) * (d * d1);
+            for (int j = 0; j < 8; ++j) {
+                const unsigned t = ty + 8 * j;
+                const auto a = sm.a[t][b];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const unsigned row = g * 32 + tx;
+                    const Halves halves{sm.w[b][0][row], sm.w[b][1][row]};
+                    const auto w = __builtin_bit_cast(Int8Block, halves);
+                    const float d = quant::fp16(sm.wd[b][row]);
+                    acc[g][j] += quant::dot32(w, a) * (d * sm.ad[t][b]);
+                }
             }
         }
-        __syncthreads();
+        if (p == 0)
+            __syncthreads();
     }
-    // XOR only within each 32-column group. After the transpose a half-wave
-    // owns one complete quantization block of the mixed vector.
-#pragma unroll
-    for (int h = 0; h < 2; ++h)
-#pragma unroll
-        for (int r = 0; r < 16; ++r)
-            sm.gate[tx + 32 * h][(ty * 16 + r) ^ tx] = acc[h][r];
     float nw4[4]{};
     if constexpr (Recompute) {
 #pragma unroll
         for (int g = 0; g < 4; ++g)
             nw4[g] = weight[g * 2048 + dim + tx];
     }
-    __syncthreads();
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const unsigned t = ty + 8 * j;
@@ -179,7 +177,7 @@ void up_mixed(const char *__restrict__ weights, size_t stride,
         float sum = 0;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const float v = sm.gate[t][g * 32 + (tx ^ (t & 31))];
+            const float v = acc[g][j];
             float nval;
             if constexpr (Recompute) {
                 const float rv = norm[(tok + t) * 8192 + g * 2048 + dim + tx];

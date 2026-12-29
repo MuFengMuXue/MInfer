@@ -102,7 +102,7 @@ bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
     auto *gated = tmp.take(n * width);
     auto x = workspace(tmp, batch.n, w.qkv_gate->layout.k, width, *w.output);
     batch.shared(input, ready, x, {{*w.qkv_gate, qkvz, "GDN QKVZ projection"},
-                                   {*w.beta_alpha, ba, "GDN beta/alpha projection"}});
+                                   {*w.beta_alpha, ba, "GDN beta/alpha projection"}}, {tmp.next, tmp.left});
     return finish_gdn(batch, tmp, shape, w, state, scan, qkvz, ba, gated, x, output, peer, bf16);
 }
 

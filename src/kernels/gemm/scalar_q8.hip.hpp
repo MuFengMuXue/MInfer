@@ -1,0 +1,110 @@
+#pragma once
+
+#include "kernels/gemm/repacked.hip.hpp"
+
+namespace minfer::quant::repacked {
+// Transpose 16-byte pieces for coalesced lane-per-row reads. Keep the resident
+// row layout intact for decode and reuse this temporary space on the same stream.
+__global__ void transpose_q8(WRow w, uint4 *payload, uint16_t *scales) {
+    __shared__ uint4 q[16][17];
+    __shared__ uint16_t d[16][18];
+    const unsigned x = threadIdx.x, y = threadIdx.y;
+    const unsigned row = blockIdx.y * 16, piece = blockIdx.x * 16;
+    const unsigned group = row & ~63u;
+    const unsigned local = row % 64;
+    const auto *src = reinterpret_cast<const uint4 *>(w.payload + (row + y) * w.stride);
+    q[y][x] = src[piece + x];
+    if (piece < w.blocks)
+        d[y][x] = w.scales[(row + y) * w.blocks + piece + x];
+    __syncthreads();
+    payload[group * w.blocks * 2 + (piece + y) * 64 + local + x] = q[x][y];
+    if (piece < w.blocks)
+        scales[group * w.blocks + (piece + y) * 64 + local + x] = d[x][y];
+}
+
+// A wave accumulates 64 rows by 32 tokens. Scalar activation loads are
+// shared by all lanes. Four waves reuse the same activation cache lines.
+__global__ __launch_bounds__(256, 2) void dense_q8_scalar(WRow w, const int8_t *__restrict__ x,
+                                                          const float *__restrict__ xs,
+                                                          float *__restrict__ out, unsigned tokens) {
+    constexpr int T = 32;
+    const unsigned lane = threadIdx.x % 64;
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const unsigned row = (blockIdx.z * gridDim.x + blockIdx.x) * 256 + wave * 64 + lane;
+    const unsigned token = blockIdx.y * T;
+    float acc[T]{};
+
+    using Word4 = int __attribute__((ext_vector_type(4)));
+    using Word16 = int __attribute__((ext_vector_type(16)));
+    using Scale2 = float __attribute__((ext_vector_type(2)));
+    struct Weights {
+        Word4 q[4];
+        uint16_t d[2];
+    };
+    auto load = [&](unsigned b) {
+        Weights p;
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            p.q[i] = reinterpret_cast<const Word4 *>(
+                w.payload)[(row & ~63u) * w.blocks * 2 + (2 * b + i) * 64 + lane];
+#pragma unroll
+        for (int i = 0; i < 2; i++)
+            p.d[i] = w.scales[(row & ~63u) * w.blocks + (b + i) * 64 + lane];
+        return p;
+    };
+
+    Weights next = load(0);
+#pragma unroll 1
+    for (unsigned b = 0; b < w.blocks; b += 2) {
+        if (b + 2 < w.blocks) {
+            // Touch the next activation lines through the vector cache ahead
+            // of scalar reads. The two half waves cover the two K blocks.
+            const unsigned i = ((b + 2) / 4 * tokens + token + lane % T) * 4 + (b + 2) % 4;
+            int hint = *reinterpret_cast<const int *>(x + 32 * i + (lane / T) * 32);
+            asm volatile("" ::"v"(hint));
+        }
+        const Weights current = next;
+        if (b + 2 < w.blocks)
+            next = load(b + 2);
+        float d[2] = {fp16(current.d[0]), fp16(current.d[1])};
+        const unsigned base = (b / 4 * tokens + token) * 4 + b % 4;
+        const auto *values = reinterpret_cast<const Word16 *>(x + 32 * base);
+        const auto *scales = reinterpret_cast<const Scale2 *>(xs + base);
+        struct Pair {
+            Word16 q[2];
+            Scale2 d[2];
+        };
+        auto fetch = [&](int j) {
+            Pair p;
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+                p.q[u] = values[(j + u) * 2];
+                p.d[u] = scales[(j + u) * 2];
+            }
+            return p;
+        };
+        Pair pending = fetch(0);
+#pragma unroll
+        for (int j = 0; j < T; j += 2) {
+            const Pair cur = pending;
+            if (j + 2 < T)
+                pending = fetch(j + 2);
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+#pragma unroll
+                for (int l = 0; l < 2; l++) {
+                    int sum = 0;
+#pragma unroll
+                    for (int h = 0; h < 8; h++)
+                        sum = __builtin_amdgcn_sdot4(cur.q[u][8 * l + h],
+                                                     current.q[2 * l + h / 4][h % 4], sum, false);
+                    acc[j + u] += float(sum) * (cur.d[u][l] * d[l]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < T; j++)
+        out[(token + j) * w.rows + row] = acc[j];
+}
+} // namespace minfer::quant::repacked

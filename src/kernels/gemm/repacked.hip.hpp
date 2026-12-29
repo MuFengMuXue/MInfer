@@ -856,6 +856,18 @@ void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
 
 
 
+// A 16-slot tail can assign four slots to each wave. Inactive waves
+// still stage weights and activations and participate in every barrier.
+template <bool Split> struct TailMapping {
+    unsigned slot, row;
+    bool active;
+
+    __device__ TailMapping(unsigned tid, unsigned count)
+        : slot(Split ? (tid / 64) * 4 + tid % 4 : tid % 16),
+          row(Split ? (tid / 4) % 16 : tid / 16),
+          active(!Split || (tid / 64) * 4 < count) {}
+};
+
 // Quartz-style 32-output-row fused Gate/Up body for BN=32/16. One block owns
 // 32 gate rows and the matching 32 up rows (stored as rows 0..31 and 32..63
 // of one LDS weight panel) for a tile of BN slots.
@@ -890,12 +902,10 @@ void moe_gate_up64(WRow gate, WRow up, const int8_t * __restrict__ xvals,
     if (!tile.count)
         return;
     const unsigned tid = threadIdx.x;
-    // Each pair of waves owns eight slots. All waves still participate in
-    // the cooperative loads, LDS barriers and the quantization epilogue.
     static_assert(!Split || BN == 16);
-    const unsigned tx = Split ? (tid & 7) + (tid >> 7) * 8 : tid % NT;
-    const unsigned ty = Split ? (tid >> 3) & 15 : tid / NT;
-    const int steps = Split && tid >= 128 && tile.count <= 8 ? 0 : BK;
+    const TailMapping<Split> map(tid, tile.count);
+    const unsigned tx = map.slot, ty = map.row;
+    constexpr int unroll_steps = Split ? 2 : 1;
     const unsigned row0 = blockIdx.x * 32;
     if (row0 >= expert_rows)
         return;
@@ -973,7 +983,8 @@ void moe_gate_up64(WRow gate, WRow up, const int8_t * __restrict__ xvals,
         if (g + 1 < n_groups)
             prefetch(g + 1);
         const int rb = ty * RR;
-#pragma unroll 1
+        const int steps = map.active ? BK : 0;
+#pragma unroll unroll_steps
         for (int kk = 0; kk < steps; ++kk) {
             int xq[NH][8];
             float dx[NH];
@@ -1045,7 +1056,7 @@ void moe_gate_up64(WRow gate, WRow up, const int8_t * __restrict__ xvals,
 // 32 accumulators), BN=32/16 use 64xBN blocks matching Quartz's shared
 // grouped-GEMM body. Weights are expanded to int8 in LDS; the token-major
 // hidden activation is read per slot and staged once per 128-value K group.
-template <Type T, int BN, int MinBlocks>
+template <Type T, int BN, int MinBlocks, bool Split = false>
 __global__ __launch_bounds__(256, MinBlocks)
 void moe_down64(WRow w, const int8_t * __restrict__ xvals,
                 const float * __restrict__ xscales, const unsigned * __restrict__ ids,
@@ -1071,7 +1082,10 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
     if (!tile.count)
         return;
     const unsigned tid = threadIdx.x;
-    const unsigned tx = tid % NT, ty = tid / NT;
+    static_assert(!Split || BN == 16);
+    const TailMapping<Split> map(tid, tile.count);
+    const unsigned tx = map.slot, ty = map.row;
+    constexpr int unroll_steps = Split ? 2 : 1;
     const unsigned row0 = blockIdx.x * 64;
     if (row0 >= expert_rows)
         return;
@@ -1145,8 +1159,9 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
         if (g + 1 < n_groups)
             prefetch(g + 1);
         const int rb = ty * RR;
-#pragma unroll 1
-        for (int kk = 0; kk < BK; ++kk) {
+        const int steps = map.active ? BK : 0;
+#pragma unroll unroll_steps
+        for (int kk = 0; kk < steps; ++kk) {
             int xq[NH][8];
             float dx[NH];
 #pragma unroll

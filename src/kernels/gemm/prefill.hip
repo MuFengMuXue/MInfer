@@ -1,6 +1,7 @@
 #include "kernels/quant/activation.hip.hpp"
 #include "kernels/quant/dot.hip.hpp"
 #include "kernels/gemm/repacked.hip.hpp"
+#include "kernels/gemm/scalar_q8.hip.hpp"
 #include "kernels/common/reduction.hip.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -379,10 +380,34 @@ hipError_t project_repacked(const Binding &w, const float *input, Activations tm
 }
 
 hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned tokens,
-                           hipStream_t stream, float *peer, bool peer_bf16) {
+                           hipStream_t stream, float *peer, bool peer_bf16,
+                           std::span<char> workspace) {
     const auto status = check_repacked(w, x, out, tokens, peer, peer_bf16);
     if (status != hipSuccess)
         return status;
+
+    // On gfx906 only large, full tiles amortize the temporary weight transpose.
+    // Restrict the path to measured local shapes. No extra resident allocation.
+    const auto &l = w.layout;
+    if (!peer && l.type == Type::q8 && tokens == 4096 && l.k == 2048 &&
+        (l.rows == 4096 || l.rows == 6144) && workspace.size() >= l.rows * l.k * 34 / 32 &&
+        reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
+        reinterpret_cast<uintptr_t>(x.scales) % 8 == 0 && !std::getenv("MINFER_Q8_PREFILL_ROWS")) {
+        const unsigned rows = l.rows, blocks = l.k / 32;
+        auto *payload = workspace.data();
+        auto *scales = reinterpret_cast<uint16_t *>(payload + l.rows * l.k);
+        const repacked::WRow src{w.payload, reinterpret_cast<const uint16_t *>(w.scales),
+                                  rows, blocks, size_t(l.payload_stride)};
+        repacked::transpose_q8<<<dim3(blocks / 8, rows / 16), dim3(16, 16), 0, stream>>>(
+            src, reinterpret_cast<uint4 *>(payload), scales);
+        if (const auto error = hipGetLastError(); error != hipSuccess)
+            return error;
+        const repacked::WRow packed{payload, scales, rows, blocks, 0};
+        repacked::dense_q8_scalar<<<dim3(8, tokens / 32, rows / 2048), 256, 0, stream>>>(
+            packed, x.values, x.scales, out, tokens);
+        return hipGetLastError();
+    }
     return dispatch_repacked(w, x, out, tokens, stream, peer, peer_bf16);
 }
 
@@ -587,7 +612,7 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
                                    Activations hidden, const unsigned *ids, const unsigned *order,
                                    unsigned experts, unsigned slots, unsigned repeat,
                                    const ExpertTile *tiles, unsigned tokens, hipStream_t stream,
-                                   bool tail8) {
+                                   bool split_tail) {
     if (!ids || !order || !repacked_moe_gate_supported(gate, up, experts, tokens, slots, repeat,
                                                        tiles, input, hidden))
         return hipErrorNotSupported;
@@ -613,7 +638,7 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
             repacked::moe_gate_up64<T, 32, 2><<<dim3(small_rows, experts), 256, 0, stream>>>(
                 gw, uw, input.values, input.scales, ids, order, table_b, hidden, repeat,
                 expert_rows, tokens);
-            if (T == Type::iq4 && tail8) {
+            if (T == Type::iq4 && split_tail) {
                 repacked::moe_gate_up64<T, 16, 3, true><<<dim3(small_rows, experts), 256, 0, stream>>>(
                     gw, uw, input.values, input.scales, ids, order, table_c, hidden, repeat,
                     expert_rows, tokens);
@@ -669,7 +694,8 @@ bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slo
 
 hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, float *output,
                                    const unsigned *ids, const unsigned *order, unsigned experts,
-                                   unsigned slots, const ExpertTile *tiles, hipStream_t stream) {
+                                   unsigned slots, const ExpertTile *tiles, hipStream_t stream,
+                                   bool split_tail) {
     if (!ids || !order || !tiles || !output ||
         reinterpret_cast<uintptr_t>(output) % alignof(float4) ||
         !down_repacked_supported(down, experts, slots, hidden))
@@ -689,8 +715,13 @@ hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, floa
                 wrow, hidden.values, hidden.scales, ids, order, table_a, output, expert_rows);
             repacked::moe_down64<T, 32, 2><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
                 wrow, hidden.values, hidden.scales, ids, order, table_b, output, expert_rows);
-            repacked::moe_down64<T, 16, 3><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
-                wrow, hidden.values, hidden.scales, ids, order, table_c, output, expert_rows);
+            if (T == Type::iq4 && split_tail) {
+                repacked::moe_down64<T, 16, 3, true><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
+                    wrow, hidden.values, hidden.scales, ids, order, table_c, output, expert_rows);
+            } else {
+                repacked::moe_down64<T, 16, 3><<<dim3(expert_rows / 64, experts), 256, 0, stream>>>(
+                    wrow, hidden.values, hidden.scales, ids, order, table_c, output, expert_rows);
+            }
         } else if (columns == 32) {
             repacked::moe_down64<T, 32, 2><<<dim3(expert_rows / 64, cap_a), 256, 0, stream>>>(
                 wrow, hidden.values, hidden.scales, ids, order, table_a, output, expert_rows);

@@ -459,10 +459,10 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
     }
     if (repacked_gate) {
         const char *tail = std::getenv("MINFER_MOE_TAIL8");
-        const bool tail8 = tail && std::string_view(tail) == "1";
+        const bool split_tail = !tail || std::string_view(tail) == "1";
         status = quant::grouped_swiglu_repacked(w.routed.gate, w.routed.up, tmp.repacked_input,
                                                 tmp.ffn.hidden, tmp.ids, tmp.order, experts, slots,
-                                                top_k, tmp.repacked_tiles, tokens, stream, tail8);
+                                                top_k, tmp.repacked_tiles, tokens, stream, split_tail);
         if (status != hipSuccess)
             return status;
         static const bool repack_down = [] {
@@ -472,7 +472,7 @@ hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *out
         if (repack_down)
             status = quant::grouped_matmul_repacked(w.routed.down, tmp.ffn.hidden, tmp.partial,
                                                     tmp.ids, tmp.order, experts, slots,
-                                                    tmp.repacked_tiles, stream);
+                                                    tmp.repacked_tiles, stream, split_tail);
         if (!repack_down || status == hipErrorNotSupported)
             status = ffn::apply_down(w.routed, tmp.ffn, tmp.partial, tokens, stream, &down_routes,
                                      tmp.wide_down_tiles);

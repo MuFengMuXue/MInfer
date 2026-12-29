@@ -32,7 +32,7 @@ bool Linear::apply(const quant::Binding &w, const float *input, float *output,
 }
 
 void Linear::shared(const float *input, quant::Activations ready, quant::Activations x,
-                    std::initializer_list<Target> targets) const {
+                    std::initializer_list<Target> targets, std::span<char> workspace) const {
     if (!targets.size())
         return;
     const auto width = targets.begin()->weight.layout.k;
@@ -87,6 +87,7 @@ void Linear::shared(const float *input, quant::Activations ready, quant::Activat
         ready = x;
     }
     for (const auto &t : targets)
-        check(quant::matmul_repacked(t.weight, ready, t.output, n, stream), rank, t.name);
+        check(quant::matmul_repacked(t.weight, ready, t.output, n, stream, nullptr, false, workspace),
+              rank, t.name);
 }
 } // namespace minfer::engine

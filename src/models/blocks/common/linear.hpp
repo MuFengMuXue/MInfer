@@ -23,6 +23,6 @@ struct Linear {
     };
     // Optional ready planes contain the same input in grouped layout.
     void shared(const float *input, quant::Activations ready, quant::Activations scratch,
-                std::initializer_list<Target> targets) const;
+                std::initializer_list<Target> targets, std::span<char> workspace = {}) const;
 };
 } // namespace minfer::engine

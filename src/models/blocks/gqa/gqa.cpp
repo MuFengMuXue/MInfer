@@ -48,11 +48,14 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
         if (bytes <= tmp.left)
             split = tmp.take<float>(count);
     }
+    const std::span<char> workspace{tmp.next, tmp.left};
     if (value == key)
-        batch.shared(input, ready, x, {{*w.query, q, "Q projection"}, {*w.key, key, "KV projection"}});
+        batch.shared(input, ready, x, {{*w.query, q, "Q projection"}, {*w.key, key, "KV projection"}},
+                     workspace);
     else
         batch.shared(input, ready, x, {{*w.query, q, "Q projection"}, {*w.key, key, "K projection"},
-                                   {*w.value, value, "V projection"}});
+                                   {*w.value, value, "V projection"}},
+                     workspace);
     const attention::Input projected{q, key, value, w.query_norm, w.key_norm};
     static const bool quant_output_enabled = [] {
         const char *e = std::getenv("MINFER_ATTN_OUTPUT_QUANT");

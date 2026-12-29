@@ -27,8 +27,10 @@ hipError_t project_repacked(const Binding &weights, const float *input, Activati
                             float *peer = nullptr, bool peer_bf16 = false);
 
 // Consume the grouped output of quantize_repacked without another quantization.
+// Optional device workspace must be disjoint from all operands until stream completion.
 hipError_t matmul_repacked(const Binding &weights, Activations x, float *output, unsigned tokens,
-                           hipStream_t stream, float *peer = nullptr, bool peer_bf16 = false);
+                           hipStream_t stream, float *peer = nullptr, bool peer_bf16 = false,
+                           std::span<char> workspace = {});
 // Residual Down projection with fused SiLU + grouped quantization epilogue.
 hipError_t matmul_repacked_mixer(const Binding &weights, Activations x, Activations low_out,
                                  float *injection, unsigned low_width, unsigned groups,
@@ -145,12 +147,13 @@ hipError_t grouped_swiglu_repacked(const Binding &gate, const Binding &up, Activ
                                    Activations hidden, const unsigned *ids, const unsigned *order,
                                    unsigned experts, unsigned slots, unsigned repeat,
                                    const ExpertTile *tiles, unsigned tokens, hipStream_t stream,
-                                   bool tail8);
+                                   bool split_tail);
 bool down_repacked_supported(const Binding &down, unsigned experts, unsigned slots,
                              Activations hidden);
 hipError_t grouped_matmul_repacked(const Binding &down, Activations hidden, float *output,
                                    const unsigned *ids, const unsigned *order, unsigned experts,
-                                   unsigned slots, const ExpertTile *tiles, hipStream_t stream);
+                                   unsigned slots, const ExpertTile *tiles, hipStream_t stream,
+                                   bool split_tail = false);
 
 // Expert matrices are stacked by row. order permutes token-major slots by expert.
 // Each input row serves repeat consecutive slots. Results retain their original slots.

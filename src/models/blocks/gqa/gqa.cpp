@@ -91,7 +91,8 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
         core::check(attention::append(options, cache, mask, position, batch.n, layout, projected,
                                       query, context, batch.stream, x, position_device, split),
                     batch.rank, "GQA attention");
-        core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16),
+        core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16,
+                                          bf16 ? workspace : std::span<char>{}),
                     batch.rank, "GQA output projection");
         return peer != nullptr;
     }

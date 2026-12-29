@@ -100,16 +100,24 @@ __device__ __forceinline__ void q8_scalar_hip(const WRow &w, const int8_t *x, co
 }
 
 // A wave accumulates 64 rows by 32 tokens. Scalar activation loads are
-// shared by all lanes. Four waves reuse the same activation cache lines.
-template <bool Scheduled>
-__global__ __launch_bounds__(256, 2) void dense_q8_scalar(
+// shared by all lanes. Local projections share cache lines across four waves.
+template <bool Scheduled, bool PeerBf16 = false>
+__global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
     WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
-    float *__restrict__ out, unsigned tokens) {
+    float *__restrict__ out, unsigned tokens, uint16_t *__restrict__ peer = nullptr) {
     constexpr int T = 32;
     const unsigned lane = threadIdx.x % 64;
     const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
-    const unsigned row = (blockIdx.z * gridDim.x + blockIdx.x) * 256 + wave * 64 + lane;
-    const unsigned token = blockIdx.y * T;
+    unsigned row, token;
+    if constexpr (PeerBf16) {
+        // 2048 output rows, two waves per block. Four consecutive blocks
+        // reuse the same 128 rows across four 32-token tiles.
+        row = (blockIdx.y % 4 * 4 + blockIdx.x / 4) * 128 + wave * 64 + lane;
+        token = (blockIdx.y / 4 * 4 + blockIdx.x % 4) * T;
+    } else {
+        row = (blockIdx.z * gridDim.x + blockIdx.x) * 256 + wave * 64 + lane;
+        token = blockIdx.y * T;
+    }
     float acc[T]{};
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
@@ -120,7 +128,11 @@ __global__ __launch_bounds__(256, 2) void dense_q8_scalar(
         q8_scalar_hip(w, x, xs, row, token, tokens, acc);
 
 #pragma unroll
-    for (int j = 0; j < T; j++)
-        out[(token + j) * w.rows + row] = acc[j];
+    for (int j = 0; j < T; j++) {
+        const unsigned i = (token + j) * w.rows + row;
+        out[i] = acc[j];
+        if constexpr (PeerBf16)
+            peer[i] = pack_bf16(acc[j]);
+    }
 }
 } // namespace minfer::quant::repacked

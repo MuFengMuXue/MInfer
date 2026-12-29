@@ -49,13 +49,17 @@ bool finish_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w
     if (n == 1)
         scan = gdn::Scan{.decode = scan.decode};
     if (fused_output && output_quant_enabled) {
+        // The recurrence scratch is free after apply on this stream. The
+        // quantized output x was allocated before this region.
+        const std::span<char> workspace{tmp.next, tmp.left};
         gdn::Outputs outputs{tmp.take(n * channels), tmp.take(n * width), gated, x};
         if (const auto count = scan.floats(shape, batch.n))
             scan.scratch = tmp.take(count);
         core::check(gdn::apply(shape, w.recurrence, state, qkvz, ba, outputs, n, batch.stream,
                                scan),
                     batch.rank, "GDN recurrence");
-        core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16),
+        core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16,
+                                          bf16 ? workspace : std::span<char>{}),
                     batch.rank, "GDN output projection");
         return peer != nullptr;
     }

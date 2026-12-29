@@ -298,13 +298,17 @@ static hipError_t check_repacked(const Binding &w, Activations tmp, float *out,
     return hipSuccess;
 }
 
+static bool peer_stripe_enabled() {
+    const char *stripe = std::getenv("MINFER_Q8_PEER_STRIPE");
+    return stripe && std::string_view(stripe) == "1";
+}
+
 static hipError_t dispatch_repacked(const Binding &w, Activations tmp, float *out,
                                     unsigned tokens, hipStream_t stream, float *peer, bool peer_bf16) {
     const auto &l = w.layout;
     if (peer && l.type == Type::q8 && tokens >= 128 && tokens % columns == 0 &&
         l.rows >= rows && l.rows % rows == 0) {
-        const char *stripe = std::getenv("MINFER_Q8_PEER_STRIPE");
-        if (stripe && std::string_view(stripe) == "1") {
+        if (peer_stripe_enabled()) {
             const dim3 grid(l.rows / rows, tokens / columns);
             const auto *scales = reinterpret_cast<const uint16_t *>(w.scales);
             if (peer_bf16)
@@ -396,17 +400,19 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
         return status;
 
     // On gfx906 only large, full tiles amortize the temporary weight transpose.
-    // Restrict the path to measured local shapes. No extra resident allocation.
+    // Restrict the path to measured local and BF16 peer shapes.
     const auto &l = w.layout;
-    if (!peer && l.type == Type::q8 && (tokens == 2048 || tokens == 4096) && l.k == 2048 &&
-        (l.rows == 4096 || l.rows == 6144) && workspace.size() >= l.rows * l.k * 34 / 32 &&
+    const bool local = !peer && (l.rows == 4096 || l.rows == 6144);
+    const bool mirror = peer && peer_bf16 && l.rows == 2048;
+    if ((local || mirror) && l.type == Type::q8 && (tokens == 2048 || tokens == 4096) &&
+        l.k == 2048 && workspace.size() >= l.rows * l.k * 34 / 32 &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
         reinterpret_cast<uintptr_t>(x.scales) % 8 == 0 && !std::getenv("MINFER_Q8_PREFILL_ROWS")) {
         // Disabling the schedule restores the previous dispatch for both sizes.
         const char *env = std::getenv("MINFER_Q8_PREFILL_ASM");
         const bool scheduled = !env || std::string_view(env) != "0";
-        if (!scheduled && tokens == 2048)
+        if ((!scheduled && (mirror || tokens == 2048)) || (mirror && peer_stripe_enabled()))
             return dispatch_repacked(w, x, out, tokens, stream, peer, peer_bf16);
         const unsigned rows = l.rows, blocks = l.k / 32;
         auto *payload = workspace.data();
@@ -418,6 +424,11 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
         if (const auto error = hipGetLastError(); error != hipSuccess)
             return error;
         const repacked::WRow packed{payload, scales, rows, blocks, 0};
+        if (mirror) {
+            repacked::dense_q8_scalar<true, true><<<dim3(16, tokens / 32), 128, 0, stream>>>(
+                packed, x.values, x.scales, out, tokens, reinterpret_cast<uint16_t *>(peer));
+            return hipGetLastError();
+        }
         const dim3 grid(8, tokens / 32, rows / 2048);
         if (scheduled)
             repacked::dense_q8_scalar<true><<<grid, 256, 0, stream>>>(

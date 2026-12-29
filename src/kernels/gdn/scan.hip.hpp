@@ -228,7 +228,7 @@ __device__ __forceinline__ float gdn_group_sum(float x) {
 // With 16 lanes each lane owns half the adjacent pairs of the 8-lane layout.
 // The first DPP add replaces the last local pairwise add, preserving the tree.
 // The first eight lanes each keep one step for a single batched output store.
-template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8>
+template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8, bool FullTiles = false>
 __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
     float *core, unsigned tokens, unsigned channels) {
@@ -280,7 +280,7 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     };
     auto fetch = [&](unsigned t0) {
         Pending next{};
-        const unsigned nt = min(TT, tokens - t0);
+        const unsigned nt = FullTiles ? TT : min(TT, tokens - t0);
         const float *qsrc = qk + size_t(t0) * 2 * qk_stride + key;
 #pragma unroll
         for (unsigned j = 0; j < loads; ++j) {
@@ -325,10 +325,13 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         __syncthreads();
         if (t0 + TT < tokens)
             next = fetch(t0 + TT);
-        const unsigned nt = min(TT, tokens - t0);
-        float result = 0.f;
+        const unsigned nt = FullTiles ? TT : min(TT, tokens - t0);
+        float result = 0.f, pending = 0.f;
 #pragma unroll
         for (unsigned tt = 0; tt < nt; ++tt) {
+            // Limit scheduling across unrolled steps to bound live LDS reads.
+            if constexpr (FullTiles)
+                __builtin_amdgcn_sched_barrier(0);
             const float decay = tile.decay[tt];
             const float beta = tile.beta[tt];
             const float value = tile.v[tt][col_local];
@@ -347,6 +350,15 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
                 p[4 * j + 3] = __fmaf_rn(state[B + 4 * j + 3], khi.w, p[4 * j + 3]);
             }
             const float kv = gdn_group_sum<LPC>(gdn_pairwise_sum(p));
+            // Only kv feeds the recurrence. Interleave the preceding output's
+            // DPP chain with this step, keeping both reduction trees intact.
+            if constexpr (FullTiles) {
+                if (tt != 0) {
+                    const float attn = gdn_group_sum<LPC>(pending);
+                    if (sub == tt - 1)
+                        result = attn;
+                }
+            }
             const float dm = __fmaf_rn(-decay, kv, value);
             const float delta = __fmul_rn(dm, beta);
             float a[B];
@@ -389,8 +401,17 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
                 a[4 * j + 2] = __fmaf_rn(s6, qhi.z, a[4 * j + 2]);
                 a[4 * j + 3] = __fmaf_rn(s7, qhi.w, a[4 * j + 3]);
             }
-            const float attn = gdn_group_sum<LPC>(gdn_pairwise_sum(a));
-            if (sub == tt)
+            if constexpr (FullTiles) {
+                pending = gdn_pairwise_sum(a);
+            } else {
+                const float attn = gdn_group_sum<LPC>(gdn_pairwise_sum(a));
+                if (sub == tt)
+                    result = attn;
+            }
+        }
+        if constexpr (FullTiles) {
+            const float attn = gdn_group_sum<LPC>(pending);
+            if (sub == TT - 1)
                 result = attn;
         }
         if (sub < nt)

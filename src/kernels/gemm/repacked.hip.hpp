@@ -846,7 +846,9 @@ void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
         // Each 16-lane row owns a slot, so no LDS transpose is needed.
 #pragma unroll
         for (int n = 0; n < NH; ++n) {
-            const unsigned slot = tx + n * NT;
+            // Derive both slot and lane from tid after K. Keeping tx live
+            // alongside ty across the loop spills one VGPR on gfx906.
+            const unsigned slot = (tid + n * NT * 16) / 16;
             if (slot >= tile.count)
                 continue;
             // Two values per lane complete one 32-value quantization block.

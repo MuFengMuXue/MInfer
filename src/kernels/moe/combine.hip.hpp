@@ -188,7 +188,7 @@ __device__ __forceinline__ void reduce_four(const float *partial, const float *p
 }
 
 // Bound the auxiliary grid so the other stream can dispatch Down concurrently.
-__global__ void reduce_shared_half(const float *__restrict__ partial,
+__global__ void reduce_shared_slice(const float *__restrict__ partial,
                                    const float *__restrict__ probability, const float *logits,
                                    float *__restrict__ output, float *__restrict__ peer,
                                    unsigned tokens) {

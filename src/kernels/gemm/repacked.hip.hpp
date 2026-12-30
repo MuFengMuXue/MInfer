@@ -660,13 +660,20 @@ __device__ __forceinline__ unsigned resolve_expert(ExpertTile &tile, const unsig
 // activation scales in LDS. The original path owns 16 adjacent rows x 2.
 // The panel holds 64 gate rows followed by 64 up rows. The epilogue pairs
 // them through LDS and writes quantized SwiGLU in the order used by Down.
-template <Type T, bool Sorted = false>
+template <Type T, bool Sorted = false, bool Tp2 = false>
 __global__ __launch_bounds__(256, 2)
 void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
                     const float * __restrict__ xscales, const unsigned * __restrict__ ids,
                     const unsigned * __restrict__ order, const ExpertTile *tiles,
                     Activations hidden, unsigned repeat, unsigned expert_rows,
                     unsigned n_tokens) {
+    if constexpr (Tp2) {
+        static_assert(Sorted && T == Type::iq4);
+        expert_rows = 256;
+        repeat = 8;
+        gate.blocks = 2048 / 32;
+        gate.rows = 256 * expert_rows;
+    }
     constexpr int BK = 4;
     constexpr int BN = 64;
     constexpr int NT = Sorted ? 16 : 32;
@@ -677,7 +684,9 @@ void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
     union Smem {
         struct {
             uint4 wlo[128][BK], whi[128][BK];
-            uint16_t wd[BK][128];
+            // Convert each scale once when staging the sorted TP2 tile.
+            // Other tiles keep their existing 16-bit LDS footprint.
+            std::conditional_t<Tp2, float, _Float16> wd[BK][128];
             XRow x[BN];
             float xd[Sorted ? BK : BN][Sorted ? BN : BK];
         } g;
@@ -775,8 +784,8 @@ void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
             sm.g.wlo[lr + 64][ksu] = make_uint4(uv.words[0], uv.words[1], uv.words[2], uv.words[3]);
             sm.g.whi[lr + 64][ksu] = make_uint4(uv.words[4], uv.words[5], uv.words[6], uv.words[7]);
         }
-        sm.g.wd[lk][lr] = pg_d;
-        sm.g.wd[lk][lr + 64] = pu_d;
+        sm.g.wd[lk][lr] = __builtin_bit_cast(_Float16, pg_d);
+        sm.g.wd[lk][lr + 64] = __builtin_bit_cast(_Float16, pu_d);
         sm.g.x[xslot].q[xlk][0] = px0;
         sm.g.x[xslot].q[xlk][1] = px1;
         sm.g.xd[Sorted ? xlk : xslot][Sorted ? xslot : xlk] = pxd;
@@ -814,7 +823,7 @@ void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
                     wlo = sm.g.wlo[rb + (r + 1) * row_step][kw];
                     whi = sm.g.whi[rb + (r + 1) * row_step][kw];
                 }
-                const float d = fp16(sm.g.wd[kk][rb + r * row_step]);
+                const float d = sm.g.wd[kk][rb + r * row_step];
 #pragma unroll
                 for (int n = 0; n < NH; ++n) {
                     int isum = 0;
@@ -830,7 +839,35 @@ void moe_gate_up128(WRow gate, WRow up, const int8_t * __restrict__ xvals,
                 }
             }
         }
-        __syncthreads();
+        if (!Tp2 || g + 1 < n_groups)
+            __syncthreads();
+    }
+    if constexpr (Tp2) {
+        // Each 16-lane row owns a slot, so no LDS transpose is needed.
+#pragma unroll
+        for (int n = 0; n < NH; ++n) {
+            const unsigned slot = tx + n * NT;
+            if (slot >= tile.count)
+                continue;
+            // Two values per lane complete one 32-value quantization block.
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const float a = swiglu_value(acc[2*p][n], acc[4+2*p][n]);
+                const float b = swiglu_value(acc[2*p+1][n], acc[5+2*p][n]);
+                float peak = fmaxf(fabsf(a), fabsf(b));
+                peak = fmaxf(peak, quant_peak_dpp<0x128>(peak));
+                peak = fmaxf(peak, quant_peak_dpp<0x124>(peak));
+                peak = fmaxf(peak, quant_peak_dpp<0x122>(peak));
+                peak = fmaxf(peak, quant_peak_dpp<0x121>(peak));
+                const float scale = peak / 127.0f;
+                const unsigned i = (tile.first + slot) * expert_rows + row0 + p * 32 + ty;
+                if (ty == 0)
+                    hidden.scales[i / 32] = scale;
+                hidden.values[i] = scale == 0 ? 0 : int8_t(roundf(a / scale));
+                hidden.values[i + 16] = scale == 0 ? 0 : int8_t(roundf(b / scale));
+            }
+        }
+        return;
     }
     const unsigned rowgrp = ty & 3;
     const bool is_gate = ty < 4;
@@ -1083,17 +1120,43 @@ void moe_gate_up64(WRow gate, WRow up, const int8_t * __restrict__ xvals,
     }
 }
 
+// In the sorted TP2 mapping, a 16-lane row owns one slot. Scatter
+// directly to token-major order for both full tiles and tails.
+template <int NT, int RR, int NH>
+__device__ __forceinline__ void scatter_down(float *out, const unsigned *order, ExpertTile tile,
+                                              unsigned expert_rows, unsigned row0,
+                                              unsigned tx, unsigned ty, const float (&acc)[RR][NH]) {
+#pragma unroll
+    for (int n = 0; n < NH; ++n) {
+        const unsigned slot = tx + n * NT;
+        if (slot >= tile.count)
+            continue;
+        const size_t orig = order[tile.first + slot];
+#pragma unroll
+        for (int r = 0; r < RR; ++r)
+            out[orig * expert_rows + row0 + ty + r * 16] = acc[r][n];
+    }
+}
+
 // Adaptive repacked MoE Down kernels. One block owns a tile of one expert:
 // BN=64 uses a 128x64 block. The 32/16-slot tails use 64xBN blocks.
 // Sorted hidden rows are contiguous within a tile. All paths scatter
 // the final projection to the original Top-K slots before reduction.
-template <Type T, int BN, int MinBlocks, bool Split = false, bool Sorted = false>
+template <Type T, int BN, int MinBlocks, bool Split = false, bool Sorted = false, bool Tp2 = false>
 __global__ __launch_bounds__(256, MinBlocks)
 void moe_down64(WRow w, const int8_t * __restrict__ xvals,
                 const float * __restrict__ xscales, const unsigned * __restrict__ ids,
                 const unsigned * __restrict__ order, const ExpertTile *tiles,
                 float * __restrict__ out, unsigned expert_rows) {
     static_assert(BN == 16 || BN == 32, "bad MoE down width");
+    if constexpr (Tp2) {
+        static_assert(Sorted && T == Type::iq4);
+        if constexpr (Split) {
+            expert_rows = 2048;
+            w.blocks = 256 / 32;
+            w.rows = 256 * expert_rows;
+        }
+    }
     constexpr int BK = 4;
     constexpr int NT = 16;
     constexpr int RG = 16;
@@ -1102,7 +1165,9 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
     union Smem {
         struct {
             uint4 wlo[64][BK], whi[64][BK];
-            uint16_t wd[BK][64];
+            // Convert once for the 32-slot TP2 tail. Split waves use less
+            // of each panel, so keep the smaller FP16 array there.
+            std::conditional_t<Tp2 && !Split, float, _Float16> wd[BK][64];
             XRow x[BN];
             float xd[BN][BK];
         } g;
@@ -1115,8 +1180,13 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
     const unsigned tid = threadIdx.x;
     static_assert(!Split || BN == 16);
     const TailMapping<Split> map(tid, tile.count);
-    const unsigned tx = map.slot, ty = map.row;
-    constexpr int unroll_steps = Split ? 2 : 1;
+    // Keep four slots per wave on split tails, but group the lanes of
+    // each slot together so they can scatter consecutive rows directly.
+    const unsigned tx = Tp2 ? tid >> 4 : map.slot;
+    const unsigned ty = Tp2 ? tid & 15 : map.row;
+    constexpr int row_step = Tp2 ? 16 : 1;
+    constexpr int shift = Tp2 ? 1 : 2;
+    constexpr int unroll_steps = Split && !Tp2 ? 2 : 1;
     const unsigned row0 = blockIdx.x * 64;
     if (row0 >= expert_rows)
         return;
@@ -1165,7 +1235,7 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
         }
     };
     auto store = [&]() {
-        const unsigned ks = lk ^ ((lr / RR) & 3u);
+        const unsigned ks = lk ^ ((lr >> shift) & 3u);
         if constexpr (T == Type::q8) {
             sm.g.wlo[lr][ks] = p_wlo;
             sm.g.whi[lr][ks] = p_whi;
@@ -1174,7 +1244,7 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
             sm.g.wlo[lr][ks] = make_uint4(v.words[0], v.words[1], v.words[2], v.words[3]);
             sm.g.whi[lr][ks] = make_uint4(v.words[4], v.words[5], v.words[6], v.words[7]);
         }
-        sm.g.wd[lk][lr] = p_wd;
+        sm.g.wd[lk][lr] = __builtin_bit_cast(_Float16, p_wd);
         if (xloader) {
             sm.g.x[xslot].q[xlk][0] = p_x0;
             sm.g.x[xslot].q[xlk][1] = p_x1;
@@ -1189,7 +1259,7 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
         __syncthreads();
         if (g + 1 < n_groups)
             prefetch(g + 1);
-        const int rb = ty * RR;
+        const int rb = Tp2 ? ty : ty * RR;
         const int steps = map.active ? BK : 0;
 #pragma unroll unroll_steps
         for (int kk = 0; kk < steps; ++kk) {
@@ -1206,16 +1276,16 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
                 xq[n][6] = int(q1.z); xq[n][7] = int(q1.w);
                 dx[n] = sm.g.xd[col][kk];
             }
-            const int kw = kk ^ (ty & 3);
+            const int kw = kk ^ ((rb >> shift) & 3);
             uint4 wlo = sm.g.wlo[rb][kw], whi = sm.g.whi[rb][kw];
 #pragma unroll
             for (int r = 0; r < RR; ++r) {
                 const uint4 lo = wlo, hi = whi;
                 if (r + 1 < RR) {
-                    wlo = sm.g.wlo[rb + r + 1][kw];
-                    whi = sm.g.whi[rb + r + 1][kw];
+                    wlo = sm.g.wlo[rb + (r + 1) * row_step][kw];
+                    whi = sm.g.whi[rb + (r + 1) * row_step][kw];
                 }
-                const float d = fp16(sm.g.wd[kk][rb + r]);
+                const float d = sm.g.wd[kk][rb + r * row_step];
 #pragma unroll
                 for (int n = 0; n < NH; ++n) {
                     int isum = 0;
@@ -1231,7 +1301,12 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
                 }
             }
         }
-        __syncthreads();
+        if (!Tp2 || g + 1 < n_groups)
+            __syncthreads();
+    }
+    if constexpr (Tp2) {
+        scatter_down<NT>(out, order, tile, expert_rows, row0, tx, ty, acc);
+        return;
     }
 #pragma unroll
     for (int n = 0; n < NH; ++n) {
@@ -1252,12 +1327,18 @@ void moe_down64(WRow w, const int8_t * __restrict__ xvals,
     }
 }
 
-template <Type T, bool Sorted = false>
+template <Type T, bool Sorted = false, bool Tp2 = false>
 __global__ __launch_bounds__(256, 2)
 void moe_down128(WRow w, const int8_t * __restrict__ xvals,
                  const float * __restrict__ xscales, const unsigned * __restrict__ ids,
                  const unsigned * __restrict__ order, const ExpertTile *tiles,
                  float * __restrict__ out, unsigned expert_rows) {
+    if constexpr (Tp2) {
+        static_assert(Sorted && T == Type::iq4);
+        expert_rows = 2048;
+        w.blocks = 256 / 32;
+        w.rows = 256 * expert_rows;
+    }
     constexpr int BK = 4;
     constexpr int BN = 64;
     constexpr int NT = Sorted ? 16 : 32;
@@ -1417,7 +1498,12 @@ void moe_down128(WRow w, const int8_t * __restrict__ xvals,
                 }
             }
         }
-        __syncthreads();
+        if (!Tp2 || g + 1 < n_groups)
+            __syncthreads();
+    }
+    if constexpr (Tp2) {
+        scatter_down<NT>(out, order, tile, expert_rows, row0, tx, ty, acc);
+        return;
     }
     const unsigned n4 = tile.count * 16;
 #pragma unroll

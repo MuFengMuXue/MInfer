@@ -143,4 +143,33 @@ __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
             peer[i] = pack_bf16(acc[j]);
     }
 }
+
+// General row-sliced variant: local FP32 partial plus BF16 peer inbox write.
+// Keeps the same 32-token tiles and row ownership as dense_q8_scalar.
+template <bool Scheduled>
+__global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer(
+    WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
+    float *__restrict__ out, unsigned tokens, uint16_t *__restrict__ peer) {
+    constexpr int T = 32;
+    const unsigned lane = threadIdx.x % 64;
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const unsigned blocks = gridDim.x;
+    const unsigned row = (blockIdx.z * blocks + blockIdx.x) * 256 + wave * 64 + lane;
+    const unsigned token = blockIdx.y * T;
+    float acc[T]{};
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
+    if constexpr (Scheduled)
+        q8_gfx906(w, x, xs, row, token, tokens, acc);
+    else
+#endif
+        q8_scalar_hip(w, x, xs, row, token, tokens, acc);
+
+#pragma unroll
+    for (int j = 0; j < T; j++) {
+        const unsigned i = (token + j) * w.rows + row;
+        out[i] = acc[j];
+        peer[i] = pack_bf16(acc[j]);
+    }
+}
 } // namespace minfer::quant::repacked

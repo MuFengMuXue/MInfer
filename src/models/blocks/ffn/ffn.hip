@@ -14,14 +14,14 @@ int binary_option(const char *key) {
 
 hipError_t make_hidden(const Weights &w, Workspace tmp, quant::Activations input, unsigned tokens,
                        unsigned slots, unsigned width, hipStream_t stream, const quant::Routing *routes,
-                       Layout layout) {
+                       Layout layout, std::span<char> workspace) {
     static const bool dense_fused = [] {
         const char *e = std::getenv("MINFER_DENSE_GATE_UP_FUSED");
         return !e || std::string_view(e) != "0";
     }();
     if (dense_fused && w.policy == Policy{} && !routes && layout == Layout::repacked) {
         const auto status = quant::dense_swiglu_repacked(w.gate, w.up, input, tmp.hidden,
-                                                          tokens, stream);
+                                                          tokens, stream, tmp.gate, tmp.up, workspace);
         if (status != hipErrorNotSupported)
             return status;
     }
@@ -116,7 +116,7 @@ hipError_t apply_down(const Weights &w, Workspace tmp, float *output, unsigned t
 
 hipError_t apply_hidden(const Weights &w, Workspace tmp, quant::Activations input,
                         unsigned tokens, hipStream_t stream, const quant::Routing *routes,
-                        Layout layout) {
+                        Layout layout, std::span<char> workspace) {
     const auto &gate = w.gate.layout;
     const auto &down = w.down.layout;
     const unsigned experts = routes ? routes->experts : 1;
@@ -128,12 +128,12 @@ hipError_t apply_hidden(const Weights &w, Workspace tmp, quant::Activations inpu
         gate.rows != down.k * experts || gate.k != w.up.layout.k || gate.rows != w.up.layout.rows ||
         gate.k > UINT32_MAX || down.rows != gate.k * experts)
         return hipErrorInvalidValue;
-    return make_hidden(w, tmp, input, tokens, slots, down.k, stream, routes, layout);
+    return make_hidden(w, tmp, input, tokens, slots, down.k, stream, routes, layout, workspace);
 }
 
 hipError_t apply(const Weights &w, Workspace tmp, quant::Activations input, float *output,
                  unsigned tokens, hipStream_t stream, const quant::Routing *routes,
-                 const quant::ExpertTile *wide_down_tiles, Layout layout) {
+                 const quant::ExpertTile *wide_down_tiles, Layout layout, std::span<char> workspace) {
     const auto &gate = w.gate.layout;
     const auto &down = w.down.layout;
     const unsigned experts = routes ? routes->experts : 1;
@@ -148,11 +148,12 @@ hipError_t apply(const Weights &w, Workspace tmp, quant::Activations input, floa
     static const int down_r4 = binary_option("MINFER_MOE_DOWN_R4");
     if (routes && down_r4 < 0)
         return hipErrorInvalidValue;
-    auto status = make_hidden(w, tmp, input, tokens, slots, down.k, stream, routes, layout);
+    auto status = make_hidden(w, tmp, input, tokens, slots, down.k, stream, routes, layout, workspace);
     if (status != hipSuccess)
         return status;
     if (layout == Layout::repacked)
-        return quant::matmul_repacked(w.down, tmp.hidden, output, tokens, stream);
+        return quant::matmul_repacked(w.down, tmp.hidden, output, tokens, stream, nullptr, false,
+                                      workspace);
     return apply_down(w, tmp, output, tokens, stream, routes, wide_down_tiles);
 }
 } // namespace minfer::ffn

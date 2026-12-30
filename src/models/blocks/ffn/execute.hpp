@@ -16,7 +16,8 @@ bool dense_repacked(const ffn::Weights &weights, unsigned tokens);
 
 // Retain the local FP32 partial. Return true only if Down also wrote the peer inbox.
 bool run_dense(Linear batch, Scratch tmp, const ffn::Weights &weights, const float *input,
-               quant::Activations ready, float *output, float *peer = nullptr, bool bf16 = false);
+               quant::Activations ready, float *output, float *peer = nullptr, bool bf16 = false,
+               std::span<char> weight_workspace = {});
 
 // Returns whether the output has already been published to the peer.
 bool run_moe(Linear batch, Scratch tmp, const moe::Weights &weights, unsigned top_k,

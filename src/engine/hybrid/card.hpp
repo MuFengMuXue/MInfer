@@ -118,6 +118,8 @@ struct HybridRunner::Card {
     MoeTiles moe_tiles{};
     char *storage{};
     size_t allocated{};
+    char *scalar_workspace{};
+    size_t scalar_workspace_bytes{};
     Scratch scratch{};
     float *scores{};
     std::vector<BoundStep> bound;

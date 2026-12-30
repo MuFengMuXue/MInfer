@@ -31,6 +31,9 @@ hipError_t project_repacked(const Binding &weights, const float *input, Activati
 hipError_t matmul_repacked(const Binding &weights, Activations x, float *output, unsigned tokens,
                            hipStream_t stream, float *peer = nullptr, bool peer_bf16 = false,
                            std::span<char> workspace = {});
+// Temporary transposed-weight workspace byte count for the Q8 scalar path.
+// Returns zero when the shape or the MINFER_Q8_FFN_SCALAR switch is disabled.
+size_t scalar_q8_ffn_workspace(const Binding &weights);
 // Residual Down projection with fused SiLU + grouped quantization epilogue.
 hipError_t matmul_repacked_mixer(const Binding &weights, Activations x, Activations low_out,
                                  float *injection, unsigned low_width, unsigned groups,
@@ -142,7 +145,9 @@ hipError_t quantize_repacked(const float *input, Activations x, unsigned tokens,
 // Fused dense/shared Gate/Up + SwiGLU + grouped activation quantization.
 // Requires default SwiGLU policy and the repacked Q8_0/IQ4_NL layout.
 hipError_t dense_swiglu_repacked(const Binding &gate, const Binding &up, Activations input,
-                                 Activations hidden, unsigned tokens, hipStream_t stream);
+                                 Activations hidden, unsigned tokens, hipStream_t stream,
+                                 float *gate_out = nullptr, float *up_out = nullptr,
+                                 std::span<char> workspace = {});
 inline constexpr unsigned repack_min_routes = 32;
 bool repacked_moe_gate_supported(const Binding &gate, const Binding &up, unsigned experts,
                                  unsigned tokens, unsigned slots, unsigned repeat,

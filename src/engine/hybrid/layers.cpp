@@ -151,7 +151,8 @@ bool HybridRunner::Card::feed_forward_row(const BoundStep &step, const float *in
                                           float *out) {
     const Linear batch{rank, stream, 1, moe_decode_counts, moe_decode_count_capacity};
     if (step.spec.ffn == model::FeedForward::dense)
-        return run_dense(batch, scratch, step.dense, input, ready, out, nullptr, false);
+        return run_dense(batch, scratch, step.dense, input, ready, out, nullptr, false,
+                         {scalar_workspace, scalar_workspace_bytes});
     auto tiles = moe_tiles;
     tiles.batch_offset = 0;
     return run_moe(batch, scratch, step.moe, step.spec.top_k, tiles, aux, input, ready,
@@ -184,7 +185,8 @@ bool HybridRunner::Card::feed_forward(const BoundStep &step, unsigned n, float *
                                 bool bf16, unsigned batch_offset) {
     const Linear batch{rank, stream, n, moe_decode_counts, moe_decode_count_capacity};
     if (step.spec.ffn == model::FeedForward::dense)
-        return run_dense(batch, scratch, step.dense, path.input(), path.ready_input(), out, peer, bf16);
+        return run_dense(batch, scratch, step.dense, path.input(), path.ready_input(), out, peer, bf16,
+                         {scalar_workspace, scalar_workspace_bytes});
     auto tiles = moe_tiles;
     tiles.batch_offset = batch_offset;
     return run_moe(batch, scratch, step.moe, step.spec.top_k, tiles, aux, path.input(),
@@ -213,7 +215,8 @@ void HybridRunner::Card::project_branch(const BoundStep &step, unsigned n, bool 
     check(rms_norm(path.shape(), n, path.values(), norm, input, stream), rank, "branch input norm");
     const Linear batch{rank, stream, n};
     if (!routed) {
-        run_dense(batch, tmp, step.dense, input, {}, out);
+        run_dense(batch, tmp, step.dense, input, {}, out, nullptr, false,
+                  {scalar_workspace, scalar_workspace_bytes});
         return;
     }
     auto *router = tmp.take(words);

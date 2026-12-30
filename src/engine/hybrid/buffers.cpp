@@ -42,6 +42,8 @@ HybridRunner::Card::~Card() {
             (void)hipHostFree(position_host);
         if (ple_rows_host)
             (void)hipHostFree(ple_rows_host);
+        if (scalar_workspace)
+            (void)hipFree(scalar_workspace);
         (void)hipFree(storage);
         if (moe_decode_counts)
             (void)hipFree(moe_decode_counts);
@@ -78,6 +80,18 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
     scratch = {storage, workspace};
     path.allocate(scratch, tokens, fuse_norm, tokens >= 256 && enabled("MINFER_HC_UP_MIXED", true));
     scores = scratch.take(rows * shard_width);
+    size_t scalar_bytes = 0;
+    for (const auto &step : bound) {
+        if (step.spec.ffn != model::FeedForward::dense)
+            continue;
+        for (const auto *w : {&step.dense.gate, &step.dense.up, &step.dense.down})
+            scalar_bytes = std::max(scalar_bytes, quant::scalar_q8_ffn_workspace(*w));
+    }
+    if (scalar_bytes) {
+        check(hipMalloc(&scalar_workspace, scalar_bytes), rank, "allocate Q8 FFN workspace");
+        scalar_workspace_bytes = scalar_bytes;
+        allocated += scalar_bytes;
+    }
     candidate = reinterpret_cast<GreedyCandidate *>(storage + candidate_offset);
     candidate_partials = reinterpret_cast<GreedyCandidate *>(storage + partial_offset);
     token_dev = reinterpret_cast<uint32_t *>(storage + token_offset);

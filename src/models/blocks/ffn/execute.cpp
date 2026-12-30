@@ -27,7 +27,8 @@ bool dense_repacked(const ffn::Weights &w, unsigned n) {
 }
 
 bool run_dense(Linear batch, Scratch tmp, const ffn::Weights &w, const float *input,
-               quant::Activations ready, float *output, float *peer, bool bf16) {
+               quant::Activations ready, float *output, float *peer, bool bf16,
+               std::span<char> weight_workspace) {
     const unsigned n = batch.n;
     if (!n || n > 4096 || !input || !output)
         throw std::invalid_argument("invalid dense FFN batch");
@@ -45,13 +46,14 @@ bool run_dense(Linear batch, Scratch tmp, const ffn::Weights &w, const float *in
     }
     const auto layout = grouped ? ffn::Layout::repacked : ffn::Layout::token_major;
     if (grouped && peer) {
-        core::check(ffn::apply_hidden(w, work, x, n, batch.stream, nullptr, layout),
+        core::check(ffn::apply_hidden(w, work, x, n, batch.stream, nullptr, layout, weight_workspace),
                     batch.rank, "dense Gate/Up");
-        core::check(quant::matmul_repacked(w.down, work.hidden, output, n, batch.stream, peer, bf16),
+        core::check(quant::matmul_repacked(w.down, work.hidden, output, n, batch.stream, peer, bf16,
+                                           weight_workspace),
                     batch.rank, "dense Down with peer write");
         return true;
     }
-    core::check(ffn::apply(w, work, x, output, n, batch.stream, nullptr, nullptr, layout),
+    core::check(ffn::apply(w, work, x, output, n, batch.stream, nullptr, nullptr, layout, weight_workspace),
                 batch.rank, "dense FFN");
     return false;
 }

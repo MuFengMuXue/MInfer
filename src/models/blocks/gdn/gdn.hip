@@ -110,7 +110,17 @@ hipError_t apply(Shape s, Weights w, State state, const float *qkvz, const float
                 if constexpr (N == 8) {
                     const unsigned cols = scan.colthread_columns;
                     const unsigned ct_blocks = s.values * width / cols;
-                    if (cols == 16 && tokens % 8 == 0)
+                    static const bool scan_asm = [] {
+                        const char *e = std::getenv("MINFER_GDN_SCAN_ASM");
+                        return !e || std::string_view(e) != "0";
+                    }();
+                    // The assembly uses 32-bit offsets in bytes from the conv base.
+                    if (cols == 16 && tokens % 8 == 0 && s.keys == 8 && s.values == 16 &&
+                        tokens <= (uint64_t{1} << 32) / (4096 * sizeof(float)) && scan_asm)
+                        scan_columns_ct<N, 16, 16, true, true><<<ct_blocks, 16 * 16, 0, stream>>>(
+                            s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
+                            s.channels());
+                    else if (cols == 16 && tokens % 8 == 0)
                         scan_columns_ct<N, 16, 16, true><<<ct_blocks, 16 * 16, 0, stream>>>(
                             s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
                             s.channels());

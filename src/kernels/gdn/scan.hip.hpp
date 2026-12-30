@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/gdn/common.hip.hpp"
+#include "kernels/gdn/scan_gfx906.hip.hpp"
 
 namespace minfer::gdn {
 namespace {
@@ -228,13 +229,15 @@ __device__ __forceinline__ float gdn_group_sum(float x) {
 // With 16 lanes each lane owns half the adjacent pairs of the 8-lane layout.
 // The first DPP add replaces the last local pairwise add, preserving the tree.
 // The first eight lanes each keep one step for a single batched output store.
-template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8, bool FullTiles = false>
+template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8, bool FullTiles = false,
+          bool UseAsm = false>
 __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
     float *core, unsigned tokens, unsigned channels) {
 #if defined(__HIP_DEVICE_COMPILE__)
     static_assert(Parts == 8 && ((LPC == 8 && (COLS == 8 || COLS == 32)) ||
                                  (LPC == 16 && COLS == 16)));
+    static_assert(!UseAsm || (FullTiles && LPC == 16 && COLS == 16));
     constexpr unsigned TT = 8;
     constexpr unsigned B = width / LPC / 2; // row pairs per lane
     constexpr unsigned B4 = B / 4;
@@ -262,6 +265,26 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         state[B + j] = matrix[(h * width + width / 2 + sub * B + j) * width + col_w];
     }
     const float scale = rsqrtf(float(width));
+
+    auto store_state = [&]() {
+#pragma unroll
+        for (unsigned j = 0; j < B; ++j) {
+            matrix[(h * width + sub * B + j) * width + col_w] = state[j];
+            matrix[(h * width + width / 2 + sub * B + j) * width + col_w] = state[B + j];
+        }
+    };
+#if defined(__gfx906__) && defined(__OPTIMIZE__)
+    if constexpr (UseAsm) {
+        static_assert(sizeof(Tile) == 8768 && __builtin_offsetof(Tile, q) == 4096 &&
+                      __builtin_offsetof(Tile, v) == 8192 && __builtin_offsetof(Tile, beta) == 8704 &&
+                      __builtin_offsetof(Tile, decay) == 8736);
+        using Local = __attribute__((address_space(3))) char;
+        const unsigned base = unsigned(reinterpret_cast<uintptr_t>((Local *)tiles));
+        scan_chunks_gfx906(state, base, qk, conv, gates, core, tokens, scale);
+        store_state();
+        return;
+    }
+#endif
 
     auto lds_index = [](unsigned i4) {
         const unsigned half = i4 / HI4;
@@ -417,11 +440,7 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         if (sub < nt)
             core[size_t(t0 + sub) * s.values * width + col] = result * scale;
     }
-#pragma unroll
-    for (unsigned j = 0; j < B; ++j) {
-        matrix[(h * width + sub * B + j) * width + col_w] = state[j];
-        matrix[(h * width + width / 2 + sub * B + j) * width + col_w] = state[B + j];
-    }
+    store_state();
 #endif
 }
 } // namespace

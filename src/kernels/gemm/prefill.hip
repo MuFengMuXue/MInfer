@@ -429,8 +429,11 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
                 packed, x.values, x.scales, out, tokens, reinterpret_cast<uint16_t *>(peer));
             return hipGetLastError();
         }
-        const dim3 grid(8, tokens / 32, rows / 2048);
-        if (scheduled)
+        const dim3 grid(repacked::local_q8_row_blocks, tokens / 32, rows / 2048);
+        if (scheduled && rows == 6144 && tokens == 4096)
+            repacked::dense_q8_scalar<true, false, true><<<grid, 256, 0, stream>>>(
+                packed, x.values, x.scales, out, tokens);
+        else if (scheduled)
             repacked::dense_q8_scalar<true><<<grid, 256, 0, stream>>>(
                 packed, x.values, x.scales, out, tokens);
         else

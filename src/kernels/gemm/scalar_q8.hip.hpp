@@ -99,9 +99,11 @@ __device__ __forceinline__ void q8_scalar_hip(const WRow &w, const int8_t *x, co
     }
 }
 
+inline constexpr unsigned local_q8_row_blocks = 8; // 2048 rows per grid.z slice
+
 // A wave accumulates 64 rows by 32 tokens. Scalar activation loads are
 // shared by all lanes. Local projections share cache lines across four waves.
-template <bool Scheduled, bool PeerBf16 = false>
+template <bool Scheduled, bool PeerBf16 = false, bool StreamOutput = false>
 __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
     WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
     float *__restrict__ out, unsigned tokens, uint16_t *__restrict__ peer = nullptr) {
@@ -115,7 +117,8 @@ __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
         row = (blockIdx.y % 4 * 4 + blockIdx.x / 4) * 128 + wave * 64 + lane;
         token = (blockIdx.y / 4 * 4 + blockIdx.x % 4) * T;
     } else {
-        row = (blockIdx.z * gridDim.x + blockIdx.x) * 256 + wave * 64 + lane;
+        const unsigned blocks = StreamOutput ? local_q8_row_blocks : gridDim.x;
+        row = (blockIdx.z * blocks + blockIdx.x) * 256 + wave * 64 + lane;
         token = blockIdx.y * T;
     }
     float acc[T]{};
@@ -130,7 +133,12 @@ __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
 #pragma unroll
     for (int j = 0; j < T; j++) {
         const unsigned i = (token + j) * w.rows + row;
-        out[i] = acc[j];
+        // Stream the large local QKV result to avoid displacing inputs
+        // still reused by the other workgroups.
+        if constexpr (StreamOutput)
+            __builtin_nontemporal_store(acc[j], out + i);
+        else
+            out[i] = acc[j];
         if constexpr (PeerBf16)
             peer[i] = pack_bf16(acc[j]);
     }

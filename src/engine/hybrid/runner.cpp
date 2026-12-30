@@ -183,6 +183,7 @@ HybridRunner::HybridRunner(const model::ResidentWeights &weights, model::HybridC
         cards[r]->attention.tiled_flash = tiled_flash;
         cards[r]->attention.stage_decode_qk = enabled("MINFER_QSA_FLASH_STAGE_QK", true);
         cards[r]->attention.prefetch_decode_v = enabled("MINFER_QSA_FLASH_PREFETCH_V", true);
+        cards[r]->attention.prefetch_sparse_v = enabled("MINFER_QSA_PREFILL_PREFETCH_V", true);
         cards[r]->attention.compact_decode_tiles = enabled("MINFER_QSA_FLASH_COMPACT", true);
         cards[r]->attention.compact_prefill_tiles = enabled("MINFER_QSA_PREFILL_COMPACT", true);
         cards[r]->attention.dense_flash = enabled("MINFER_GQA_FLASH_DENSE", true) &&

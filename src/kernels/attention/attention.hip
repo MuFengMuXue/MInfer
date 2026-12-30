@@ -292,21 +292,33 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
                         cache, mask, query, in.query, position, position_device, output, {}, 0);
             }
         } else if (four_heads && BlockValue && options.skip_masked_values && mask.flags && mask.group == 4) {
-            if (quant && Gated && BlockKey && options.compact_prefill_tiles &&
-                !dynamic_position && max_end >= 32768)
-                flash_grouped<4, true, true, true, true, true, 0, false, true>
-                    <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
-                        cache, mask, query, in.query, position, position_device, output,
-                        output_quant, tokens);
-            else if (quant)
-                flash_grouped<4, Gated, BlockKey, BlockValue, true, true>
-                    <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
-                        cache, mask, query, in.query, position, position_device, output,
-                        output_quant, tokens);
-            else
-                flash_grouped<4, Gated, BlockKey, BlockValue, true>
-                    <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
-                        cache, mask, query, in.query, position, position_device, output, {}, 0);
+            auto run_sparse = [&]<bool Prefetch>() -> hipError_t {
+                // Compact long-context tiles usually contain a single visible
+                // V group, so keep their original load schedule. Prefetch the
+                // regular sparse tiles where each wave consumes several groups.
+                if (quant && Gated && BlockKey && options.compact_prefill_tiles &&
+                    !dynamic_position && max_end >= 32768)
+                    flash_grouped<4, true, true, true, true, true, 0, false, true, false,
+                                  false, 256, false, false, false>
+                        <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
+                            cache, mask, query, in.query, position, position_device, output,
+                            output_quant, tokens);
+                else if (quant)
+                    flash_grouped<4, Gated, BlockKey, BlockValue, true, true, 0, false, false,
+                                  false, false, 256, false, false, Prefetch>
+                        <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
+                            cache, mask, query, in.query, position, position_device, output,
+                            output_quant, tokens);
+                else
+                    flash_grouped<4, Gated, BlockKey, BlockValue, true, false, 0, false, false,
+                                  false, false, 256, false, false, Prefetch>
+                        <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
+                            cache, mask, query, in.query, position, position_device, output, {}, 0);
+                return hipGetLastError();
+            };
+            if (options.prefetch_sparse_v)
+                return run_sparse.template operator()<true>();
+            return run_sparse.template operator()<false>();
         } else if (four_heads) {
             if (options.dense_flash && BlockKey && BlockValue && !mask.flags && quant) {
                 // Pair adjacent queries only when their causal ends cannot straddle

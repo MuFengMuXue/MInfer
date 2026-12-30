@@ -13,7 +13,8 @@ namespace {
 template <unsigned Heads, bool Gated, bool BlockKey = false, bool BlockValue = false,
           bool Sparse = false, bool QuantOut = false, unsigned Parts = 0, bool Indexed = false,
           bool Compact = false, bool Dense = false, bool PairRows = false,
-          unsigned MaxWidth = 256, bool Window = false, bool UnitScore = false>
+          unsigned MaxWidth = 256, bool Window = false, bool UnitScore = false,
+          bool PrefetchV = false>
 __global__ __launch_bounds__(MaxWidth == 512 ? 512 : 1024)
 void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned position,
                    const unsigned *position_device, float *output, quant::Activations out_quant,
@@ -38,6 +39,8 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
     // statistics in SGPRs and limiting the live QK blocks to one.
     constexpr bool scalar_stats = width == 512 || Dense ||
                                   (Sparse && Heads == 4 && QuantOut && Gated && BlockKey && BlockValue);
+    static_assert(!PrefetchV || Sparse);
+    constexpr bool prefetched_q8 = PrefetchV && QuantOut && Gated && BlockKey && BlockValue;
     // Unit-score SWA can broadcast a wave-uniform key index via readlane.
     constexpr bool tiled = Parts || Heads != 2 || UnitScore;
     // Start the longest causal rows first to shorten the grid tail.
@@ -111,7 +114,7 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
                 : score[h] * (width == 256 ? (1.f / 16.f) : rsqrtf(float(width)));
             const float v = live ? scaled : -INFINITY;
             float next = v;
-            if constexpr (PairRows || Compact) {
+            if constexpr (PairRows || Compact || prefetched_q8) {
                 // Match the lane exchanges of wave_sum without extra bpermutes.
                 next = fmaxf(next, __shfl_xor(next, 32, 64));
                 next = fmaxf(next, __int_as_float(__builtin_amdgcn_ds_swizzle(
@@ -244,10 +247,72 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
             // One bit per complete four-position group, consumed in the
             // original order. Leave the unfinished suffix to the scalar loop.
             auto groups = __ballot(visible && lane % 4 == 0 && lane + 4 <= limit);
-            while (groups) {
-                const unsigned offset = __ffsll(groups) - 1;
-                add_values.template operator()<4>(offset);
-                groups &= groups - 1;
+            if constexpr (PrefetchV && BlockValue) {
+                struct Payload { uint4 data; ushort4 scales; };
+                auto load_values = [&](unsigned j) __attribute__((always_inline)) {
+                    const unsigned source = Indexed ? __builtin_amdgcn_readlane(p, j) : start + j;
+                    const size_t group = value_group(source, s.kv_heads, kv);
+                    const BlockIndex vec = group * 64 + lane, scale = group * 8 + lane / 8;
+                    return Payload{reinterpret_cast<const uint4 *>(cache.value.data)[vec],
+                                   reinterpret_cast<const ushort4 *>(cache.value.scales)[scale]};
+                };
+                auto add_buffered = [&](unsigned j, const Payload &payload)
+                                         __attribute__((always_inline)) {
+                    struct Four { char4 row[4]; };
+                    const auto rows = __builtin_bit_cast(Four, payload.data);
+                    char4 values[4];
+                    float scales[4];
+#pragma unroll
+                    for (unsigned u = 0; u < 4; ++u)
+                        values[u] = rows.row[u];
+                    scales[0] = quant::fp16(payload.scales.x);
+                    scales[1] = quant::fp16(payload.scales.y);
+                    scales[2] = quant::fp16(payload.scales.z);
+                    scales[3] = quant::fp16(payload.scales.w);
+#pragma unroll
+                    for (unsigned u = 0; u < 4; ++u) {
+                        const auto bytes = values[u];
+                        const float scale = scales[u];
+                        const float v[] = {scale * bytes.x, scale * bytes.y, scale * bytes.z,
+                                           scale * bytes.w};
+#pragma unroll
+                        for (unsigned h = 0; h < queries; ++h) {
+                            const float w = tiled
+                                ? __int_as_float(__builtin_amdgcn_readlane(
+                                      __float_as_int(weights[h]), j + u))
+                                : __shfl(weights[h], j + u, 64);
+                            // Only complete visible groups reach this loop. As in
+                            // compact tiles, zero times a finite Q8 value adds zero.
+                            if (Compact || prefetched_q8 || w != 0) {
+#pragma unroll
+                                for (unsigned i = 0; i < 4; ++i)
+                                    accum[h][i] += w * v[i];
+                            }
+                        }
+                    }
+                };
+                if (groups) {
+                    unsigned offset = __ffsll(groups) - 1;
+                    auto current = load_values(offset);
+                    // Issue the next visible group before consuming the current
+                    // one, preserving the original order and scalar tail.
+                    groups &= groups - 1;
+                    while (groups) {
+                        const unsigned next_offset = __ffsll(groups) - 1;
+                        const auto ahead = load_values(next_offset);
+                        add_buffered(offset, current);
+                        current = ahead;
+                        offset = next_offset;
+                        groups &= groups - 1;
+                    }
+                    add_buffered(offset, current);
+                }
+            } else {
+                while (groups) {
+                    const unsigned offset = __ffsll(groups) - 1;
+                    add_values.template operator()<4>(offset);
+                    groups &= groups - 1;
+                }
             }
             j = limit & ~3u;
         } else if constexpr (tiled || (!BlockValue && !Sparse && UnitScore)) {

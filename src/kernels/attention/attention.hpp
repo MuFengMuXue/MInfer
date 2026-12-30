@@ -25,6 +25,8 @@ struct Options {
     // Compute independent QK tiles in parallel within each of the original eight parts.
     bool stage_decode_qk = false;
     bool prefetch_decode_v = false;
+    // Prefetch the next visible V group on regular sparse prefill tiles.
+    bool prefetch_sparse_v = false;
     bool compact_decode_tiles = false;
     // Opt-in: paired GQA heads with 32 indexed or 64 dense partitions.
     // Both can change the floating-point reduction order.

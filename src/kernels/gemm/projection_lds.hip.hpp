@@ -11,13 +11,19 @@ template <unsigned Width, unsigned Rows, bool Vector>
 __global__ void project_lds_f32(const float *__restrict__ weights, const float *__restrict__ input,
                            float *output) {
     static_assert(Width % 128 == 0 && Rows % 16 == 0);
-    __shared__ alignas(16) float panel[32][128];
+    __shared__ alignas(16) float panels[Vector ? 2 : 1][32][128];
     const unsigned tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
     const unsigned row = (wave % 4) * 4, token = (wave / 4) * 8;
-    const unsigned first_row = blockIdx.x * 16, first_token = blockIdx.y * 16;
+    // Adjacent blocks reuse a weight tile across four batches of 16 tokens.
+    const bool grouped = Vector && Rows >= 256 && gridDim.x == Rows / 4;
+    const unsigned group = grouped ? 4 : 1;
+    const unsigned first_row = (grouped ? blockIdx.x / 4 : blockIdx.x) * 16;
+    const unsigned first_token = (blockIdx.y * group + (grouped ? blockIdx.x % 4 : 0)) * 16;
     float sums[8][4]{};
 #pragma unroll 1
     for (unsigned base = 0; base < Width; base += 128) {
+        // Alternate panels so the next load cannot overwrite a slow wave's data.
+        auto &panel = panels[Vector ? (base / 128) % 2 : 0];
         if constexpr (Vector) {
             // Each half-wave stages one complete row of each plane.
             const unsigned r = tid / 32, v = tid % 32;
@@ -48,7 +54,8 @@ __global__ void project_lds_f32(const float *__restrict__ weights, const float *
                     sums[t][r] += x * w[r];
             }
         }
-        __syncthreads();
+        if constexpr (!Vector)
+            __syncthreads();
     }
 #pragma unroll
     for (unsigned t = 0; t < 8; ++t) {
@@ -77,9 +84,11 @@ hipError_t project_lds(const quant::Binding &matrix, const float *input, float *
         reinterpret_cast<uintptr_t>(output) % alignof(float4))
         return project(matrix, input, output, tokens, stream);
     const auto *weights = reinterpret_cast<const float *>(matrix.payload);
-    const dim3 grid(Rows / 16, tokens / 16);
-    if ((reinterpret_cast<uintptr_t>(weights) | reinterpret_cast<uintptr_t>(input)) %
-            alignof(float4) == 0)
+    const bool aligned = ((reinterpret_cast<uintptr_t>(weights) |
+                           reinterpret_cast<uintptr_t>(input)) % alignof(float4)) == 0;
+    const unsigned group = aligned && Rows >= 256 && tokens % 64 == 0 ? 4 : 1;
+    const dim3 grid(Rows / 16 * group, tokens / (16 * group));
+    if (aligned)
         detail::project_lds_f32<Width, Rows, true><<<grid, 512, 0, stream>>>(weights, input, output);
     else
         detail::project_lds_f32<Width, Rows, false><<<grid, 512, 0, stream>>>(weights, input, output);

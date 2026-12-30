@@ -6,6 +6,7 @@
 #include "kernels/qsa/position.hip.hpp"
 #include "kernels/gemm/projection_lds.hip.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <string_view>
 
@@ -29,8 +30,12 @@ hipError_t launch_decode_index(Index s, State state, Weights w, Workspace tmp, u
         return status;
     const unsigned groups = device ? stride : (position + 1) / s.group;
     const unsigned blocks = std::min(1024u, (groups + 7) / 8);
-    score_decode<<<blocks, 64, 0, stream>>>(state.pooled, tmp, position, device, stride,
-                                           s.top_tokens / s.group, s.width);
+    if (packed_index_keys(s))
+        score_decode<true><<<blocks, 64, 0, stream>>>(state.pooled, tmp, position, device, stride,
+                                                     s.top_tokens / s.group, s.width);
+    else
+        score_decode<false><<<blocks, 64, 0, stream>>>(state.pooled, tmp, position, device, stride,
+                                                      s.top_tokens / s.group, s.width);
     return hipGetLastError();
 }
 
@@ -177,7 +182,8 @@ hipError_t select(Index s, State state, Weights w, Workspace tmp, const float *i
     if (!s.width || s.width > 256 || !s.heads || s.heads > 65535 || !s.rotation.valid(s.width) ||
         !state.raw || !state.pooled || !tmp.query || !tmp.key || !tmp.keep || !tmp.scores ||
         !w.query_norm || !w.key_norm || w.query.layout.rows != s.heads * s.width ||
-        w.key.layout.rows != s.width || w.query.layout.k != w.key.layout.k)
+        w.key.layout.rows != s.width || w.query.layout.k != w.key.layout.k ||
+        (packed_index_keys(s) && reinterpret_cast<uintptr_t>(state.pooled) % 16))
         return hipErrorInvalidValue;
     // Full FP32 panels use the same reduction tree as the wave projection.
     // Other types, strides and shapes fall back inside project_lds.
@@ -244,13 +250,21 @@ hipError_t select(Index s, State state, Weights w, Workspace tmp, const float *i
             tile.keep += size_t(offset) * stride;
             // Dense rows still need all-visible flags when a later row is sparse.
             if (groups > limit) {
-                if (tiled && n >= 128 && groups >= 1024 && shared_keys())
-                    score_shared_keys<<<shared_score_grid(groups, n), 64, 0, stream>>>(
-                        state.pooled, tile, pos, stride, limit, s.width, n);
-                else if (tiled)
-                    score_tiles<<<dim3((groups + 15) / 16, n), 64, 0, stream>>>(
-                        state.pooled, tile, pos, stride, limit, s.width);
-                else
+                if (tiled && n >= 128 && groups >= 1024 && shared_keys()) {
+                    if (packed_index_keys(s))
+                        score_shared_keys<true><<<shared_score_grid(groups, n), 64, 0, stream>>>(
+                            state.pooled, tile, pos, stride, limit, s.width, n);
+                    else
+                        score_shared_keys<false><<<shared_score_grid(groups, n), 64, 0, stream>>>(
+                            state.pooled, tile, pos, stride, limit, s.width, n);
+                } else if (tiled) {
+                    if (packed_index_keys(s))
+                        score_tiles<true><<<dim3((groups + 15) / 16, n), 64, 0, stream>>>(
+                            state.pooled, tile, pos, stride, limit, s.width);
+                    else
+                        score_tiles<false><<<dim3((groups + 15) / 16, n), 64, 0, stream>>>(
+                            state.pooled, tile, pos, stride, limit, s.width);
+                } else
                     score_groups<<<dim3(groups, n), 64, 0, stream>>>(
                         s, state.pooled, tile, pos, stride);
                 if (auto err = hipGetLastError(); err != hipSuccess)
@@ -286,7 +300,8 @@ hipError_t select_device(Index s, State state, Weights w, Workspace tmp, const f
     if (!s.width || s.width > 256 || !s.heads || s.heads > 65535 || !s.rotation.valid(s.width) ||
         !state.raw || !state.pooled || !tmp.query || !tmp.key || !tmp.keep || !tmp.scores ||
         !w.query_norm || !w.key_norm || w.query.layout.rows != s.heads * s.width ||
-        w.key.layout.rows != s.width || w.query.layout.k != w.key.layout.k)
+        w.key.layout.rows != s.width || w.query.layout.k != w.key.layout.k ||
+        (packed_index_keys(s) && reinterpret_cast<uintptr_t>(state.pooled) % 16))
         return hipErrorInvalidValue;
     bool fused_query = false;
     hipError_t status = hipSuccess;

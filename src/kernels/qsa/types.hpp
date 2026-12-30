@@ -8,7 +8,7 @@ namespace minfer::qsa {
 struct Index {
     unsigned heads, width, group, top_tokens;
     attention::Rotation rotation;
-    bool tiled_scores = true, lds_projection = false;
+    bool tiled_scores = true, lds_projection = false, packed_keys = false;
 };
 
 // Raw keys and pooled keys are FP16. Each rank maintains its own identical index.

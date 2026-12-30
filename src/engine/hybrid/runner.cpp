@@ -177,6 +177,7 @@ HybridRunner::HybridRunner(const model::ResidentWeights &weights, model::HybridC
                               .colthread = colthread, .decode = decode_update};
         cards[r]->index.lds_projection = enabled("MINFER_QSA_INDEX_LDS", true);
         cards[r]->index.tiled_scores = enabled("MINFER_QSA_SCORE_TILE", true);
+        cards[r]->index.packed_keys = enabled("MINFER_QSA_INDEX_PACKED", true);
         cards[r]->attention.skip_masked_values = enabled("MINFER_QSA_SKIP_V", true);
         cards[r]->attention.pair_prefill = pair_heads;
         cards[r]->attention.tiled_flash = tiled_flash;

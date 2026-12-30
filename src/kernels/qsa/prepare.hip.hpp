@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/qsa/types.hpp"
+#include "kernels/qsa/layout.hpp"
 #include <hip/hip_runtime.h>
 #include "kernels/attention/rope.hip.hpp"
 #include "kernels/quant/traits.hip.hpp"
@@ -24,8 +25,12 @@ __device__ void pool_row(Index s, State state, const float *norm, unsigned pool)
     }
     __syncthreads();
     attention::normalize_rotate(x, norm, s.width, s.rotation, start);
-    for (unsigned i = threadIdx.x; i < s.width; i += 64)
-        state.pooled[size_t(pool) * s.width + i] = __builtin_bit_cast(uint16_t, _Float16(x[i]));
+    const bool packed = packed_index_keys(s);
+    for (unsigned i = threadIdx.x; i < s.width; i += 64) {
+        const unsigned offset = packed ? packed_key_offset(i) : i;
+        state.pooled[size_t(pool) * s.width + offset] =
+            __builtin_bit_cast(uint16_t, _Float16(x[i]));
+    }
 }
 
 __global__ void pool_keys(Index s, State state, const float *norm, unsigned first) {

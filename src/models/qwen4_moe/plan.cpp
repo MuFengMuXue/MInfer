@@ -34,6 +34,12 @@ SessionLayout q4::session_layout(unsigned capacity, const ExecutionPlan &plan, u
         bytes += count;
         return offset;
     };
+    auto reserve_index = [](size_t &bytes, size_t count) {
+        bytes = (bytes + 15) & ~size_t(15);
+        const auto offset = bytes;
+        bytes += (count + 15) & ~size_t(15);
+        return offset;
+    };
     for (const auto &step : plan.steps()) {
         if (step.weight_id >= layers || step.spec != layer(step.weight_id))
             throw std::invalid_argument("execution plan does not match Qwen4 weights");
@@ -48,8 +54,8 @@ SessionLayout q4::session_layout(unsigned capacity, const ExecutionPlan &plan, u
         }
         if ((flags & index) && pools > index_top_k / pool_size) {
             slot.group = pool_size;
-            slot.raw = reserve(layout.index_bytes, size_t(capacity) * index_dim * sizeof(uint16_t));
-            slot.pooled = reserve(layout.index_bytes, pools * index_dim * sizeof(uint16_t));
+            slot.raw = reserve_index(layout.index_bytes, size_t(capacity) * index_dim * sizeof(uint16_t));
+            slot.pooled = reserve_index(layout.index_bytes, pools * index_dim * sizeof(uint16_t));
         }
     }
     return layout;

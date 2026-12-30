@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/qsa/prepare.hip.hpp"
+#include "kernels/qsa/layout.hpp"
 #include "kernels/qsa/score.hip.hpp"
 
 namespace minfer::qsa {
@@ -33,12 +34,15 @@ __global__ void score_groups_at(Index s, const uint16_t *pooled, Workspace tmp,
     if (p >= complete || complete <= s.top_tokens / s.group)
         return;
     const auto *key = pooled + size_t(p) * s.width;
+    const bool packed = packed_index_keys(s);
     float sum = 0;
     for (unsigned h = 0; h < s.heads; ++h) {
         const auto *q = tmp.query + (size_t(t) * s.heads + h) * s.width;
         float score = 0;
-        for (unsigned i = threadIdx.x; i < s.width; i += 64)
-            score += q[i] * quant::fp16(key[i]);
+        for (unsigned i = threadIdx.x; i < s.width; i += 64) {
+            const unsigned offset = packed ? packed_key_offset(i) : i;
+            score += q[i] * quant::fp16(key[offset]);
+        }
         sum += fmaxf(0.f, wave_sum(score));
     }
     if (!threadIdx.x)

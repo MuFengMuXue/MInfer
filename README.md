@@ -24,6 +24,12 @@ cmake --build build
 ```
 *注意如果有PLE词表需要传入--ple "path/to/ple"*
 
+### 可选的 GDN 连续 FMA
+
+启动前设置 `MINFER_GDN_SCAN_FMA=1`，可在 gfx906 上为符合条件的 Qwen4 TP2 预填充块启用连续 FMA。它会改变 FP32 累加顺序，可能改变专家选择和生成结果。默认关闭，取消设置或设为 `0` 即可恢复原有归约顺序。
+
+`MINFER_GDN_SCAN_ASM=0` 优先级更高，会禁用两种 GDN Scan 汇编路径。当分块长度不能被 8 整除时，仍使用 HIP。
+
 ## 测试数据
 
 测试环境：双 AMD Instinct MI50（16 GiB，gfx906）150W、ROCm 7.14、TP2 P2P、内存 32G

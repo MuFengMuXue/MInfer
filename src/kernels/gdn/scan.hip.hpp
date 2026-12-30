@@ -226,18 +226,20 @@ __device__ __forceinline__ float gdn_group_sum(float x) {
 }
 #endif
 
+enum class ScanAsm { disabled, pairwise, serial_fma };
+
 // With 16 lanes each lane owns half the adjacent pairs of the 8-lane layout.
 // The first DPP add replaces the last local pairwise add, preserving the tree.
 // The first eight lanes each keep one step for a single batched output store.
 template <unsigned Parts, unsigned LPC = 8, unsigned COLS = 8, bool FullTiles = false,
-          bool UseAsm = false>
+          ScanAsm Mode = ScanAsm::disabled>
 __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
     Shape s, float *matrix, const float *qk, const float *gates, const float *conv,
     float *core, unsigned tokens, unsigned channels) {
 #if defined(__HIP_DEVICE_COMPILE__)
     static_assert(Parts == 8 && ((LPC == 8 && (COLS == 8 || COLS == 32)) ||
                                  (LPC == 16 && COLS == 16)));
-    static_assert(!UseAsm || (FullTiles && LPC == 16 && COLS == 16));
+    static_assert(Mode == ScanAsm::disabled || (FullTiles && LPC == 16 && COLS == 16));
     constexpr unsigned TT = 8;
     constexpr unsigned B = width / LPC / 2; // row pairs per lane
     constexpr unsigned B4 = B / 4;
@@ -274,13 +276,14 @@ __global__ __launch_bounds__(COLS * LPC, 1) void scan_columns_ct(
         }
     };
 #if defined(__gfx906__) && defined(__OPTIMIZE__)
-    if constexpr (UseAsm) {
+    if constexpr (Mode != ScanAsm::disabled) {
         static_assert(sizeof(Tile) == 8768 && __builtin_offsetof(Tile, q) == 4096 &&
                       __builtin_offsetof(Tile, v) == 8192 && __builtin_offsetof(Tile, beta) == 8704 &&
                       __builtin_offsetof(Tile, decay) == 8736);
         using Local = __attribute__((address_space(3))) char;
         const unsigned base = unsigned(reinterpret_cast<uintptr_t>((Local *)tiles));
-        scan_chunks_gfx906(state, base, qk, conv, gates, core, tokens, scale);
+        scan_chunks_gfx906<Mode == ScanAsm::serial_fma>(
+            state, base, qk, conv, gates, core, tokens, scale);
         store_state();
         return;
     }

@@ -25,6 +25,12 @@ cmake --build build
 
 *Note: if the model has a PLE vocabulary, pass it with `--ple "path/to/ple"`.*
 
+### Optional GDN serial FMA
+
+Set `MINFER_GDN_SCAN_FMA=1` before launch to enable serial FMA for eligible Qwen4 TP2 prefill chunks on gfx906. This changes the FP32 accumulation order and may change expert selection and generated tokens. Leave it unset or set it to `0` for the default reduction order.
+
+`MINFER_GDN_SCAN_ASM=0` takes precedence and disables both GDN Scan assembly paths. Chunks whose token counts are not multiples of eight still use HIP.
+
 ## Benchmarks
 
 Test environment: dual AMD Instinct MI50 (16 GiB, gfx906, 150 W), ROCm 7.14, TP2 P2P, 32 GiB system RAM.

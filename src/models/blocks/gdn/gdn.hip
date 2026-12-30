@@ -110,21 +110,29 @@ hipError_t apply(Shape s, Weights w, State state, const float *qkvz, const float
                 if constexpr (N == 8) {
                     const unsigned cols = scan.colthread_columns;
                     const unsigned ct_blocks = s.values * width / cols;
-                    static const bool scan_asm = [] {
-                        const char *e = std::getenv("MINFER_GDN_SCAN_ASM");
-                        return !e || std::string_view(e) != "0";
-                    }();
-                    // The assembly uses 32-bit offsets in bytes from the conv base.
-                    if (cols == 16 && tokens % 8 == 0 && s.keys == 8 && s.values == 16 &&
-                        tokens <= (uint64_t{1} << 32) / (4096 * sizeof(float)) && scan_asm)
-                        scan_columns_ct<N, 16, 16, true, true><<<ct_blocks, 16 * 16, 0, stream>>>(
-                            s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
-                            s.channels());
-                    else if (cols == 16 && tokens % 8 == 0)
-                        scan_columns_ct<N, 16, 16, true><<<ct_blocks, 16 * 16, 0, stream>>>(
-                            s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
-                            s.channels());
-                    else if (cols == 16)
+                    if (cols == 16 && tokens % 8 == 0) {
+                        static const ScanAsm mode = [] {
+                            const char *enable = std::getenv("MINFER_GDN_SCAN_ASM");
+                            if (enable && std::string_view(enable) == "0")
+                                return ScanAsm::disabled;
+                            const char *fma = std::getenv("MINFER_GDN_SCAN_FMA");
+                            return fma && std::string_view(fma) == "1"
+                                ? ScanAsm::serial_fma : ScanAsm::pairwise;
+                        }();
+                        auto full = [&]<ScanAsm Mode>() {
+                            scan_columns_ct<N, 16, 16, true, Mode><<<ct_blocks, 16 * 16, 0, stream>>>(
+                                s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
+                                s.channels());
+                        };
+                        // Both assembly modes use 32-bit byte offsets from the conv base.
+                        if (mode == ScanAsm::disabled || s.keys != 8 || s.values != 16 ||
+                            tokens > (uint64_t{1} << 32) / (4096 * sizeof(float)))
+                            full.template operator()<ScanAsm::disabled>();
+                        else if (mode == ScanAsm::serial_fma)
+                            full.template operator()<ScanAsm::serial_fma>();
+                        else
+                            full.template operator()<ScanAsm::pairwise>();
+                    } else if (cols == 16)
                         scan_columns_ct<N, 16, 16><<<ct_blocks, 16 * 16, 0, stream>>>(
                             s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
                             s.channels());

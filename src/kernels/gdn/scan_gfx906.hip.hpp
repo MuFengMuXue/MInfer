@@ -12,6 +12,9 @@ namespace {
 // v55:58 the previous output, and v60:70 the next chunk's global loads.
 // Match HIP: round state * decay, then fuse k * delta with that product.
 // The two decay multiplies between DPPs also satisfy the DPP RAW delay.
+// SerialFma changes only the two lane-local dot products. Select the
+// instruction sequence at assembly time, outside runtime control flow.
+template <bool SerialFma>
 __device__ __forceinline__ void scan_chunks_gfx906(
     float (&state)[8], unsigned base, const float *qk, const float *conv,
     const float *gates, float *core, unsigned tokens, float scale) {
@@ -77,6 +80,15 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         .irp step, 0,1,2,3,4,5,6,7
         s_waitcnt lgkmcnt(0)
         v_mul_f32 v51, %[s0], v32
+        .if %[serial]
+        v_fmac_f32 v51, %[s1], v33
+        v_fmac_f32 v51, %[s2], v34
+        v_fmac_f32 v51, %[s3], v35
+        v_fmac_f32 v51, %[s4], v36
+        v_fmac_f32 v51, %[s5], v37
+        v_fmac_f32 v51, %[s6], v38
+        v_fmac_f32 v51, %[s7], v39
+        .else
         v_mul_f32 v52, %[s1], v33
         v_mul_f32 v53, %[s2], v34
         v_mul_f32 v54, %[s3], v35
@@ -84,11 +96,14 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         v_fmac_f32 v52, %[s5], v37
         v_fmac_f32 v53, %[s6], v38
         v_fmac_f32 v54, %[s7], v39
+        .endif
         ds_read_b128 v[40:43], %[k] offset:(4096 + 512 * \step)
         ds_read_b128 v[44:47], %[k] offset:(4352 + 512 * \step)
+        .if !%[serial]
         v_add_f32 v51, v51, v52
         v_add_f32 v53, v53, v54
         v_add_f32 v51, v51, v53
+        .endif
         v_mul_f32 %[s0], v49, %[s0]
         v_mul_f32 %[s1], v49, %[s1]
         v_add_f32_dpp v51, v51, v51 quad_perm:[1,0,3,2]
@@ -149,6 +164,15 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         s_waitcnt lgkmcnt(0)
         .endif
         v_mul_f32 v55, %[s0], v40
+        .if %[serial]
+        v_fmac_f32 v55, %[s1], v41
+        v_fmac_f32 v55, %[s2], v42
+        v_fmac_f32 v55, %[s3], v43
+        v_fmac_f32 v55, %[s4], v44
+        v_fmac_f32 v55, %[s5], v45
+        v_fmac_f32 v55, %[s6], v46
+        v_fmac_f32 v55, %[s7], v47
+        .else
         v_mul_f32 v56, %[s1], v41
         v_mul_f32 v57, %[s2], v42
         v_mul_f32 v58, %[s3], v43
@@ -159,6 +183,7 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         v_add_f32 v55, v55, v56
         v_add_f32 v57, v57, v58
         v_add_f32 v55, v55, v57
+        .endif
         .endr
         s_nop 1
         v_add_f32_dpp v55, v55, v55 quad_perm:[1,0,3,2]
@@ -190,7 +215,8 @@ __device__ __forceinline__ void scan_chunks_gfx906(
           [out] "=&v"(result),
           [s0] "+&v"(state[0]), [s1] "+&v"(state[1]), [s2] "+&v"(state[2]), [s3] "+&v"(state[3]),
           [s4] "+&v"(state[4]), [s5] "+&v"(state[5]), [s6] "+&v"(state[6]), [s7] "+&v"(state[7])
-        : [Q] "s"(qk + key), [K] "s"(qk + key + 1024), [V] "s"(conv + 2048 + block_col),
+        : [serial] "i"(int(SerialFma)),
+          [Q] "s"(qk + key), [K] "s"(qk + key + 1024), [V] "s"(conv + 2048 + block_col),
           [G] "s"(gates + h), [O] "s"(core + block_col), [vm] "s"(vm), [gm] "s"(gm), [scale] "s"(scale),
           [lanes] "s"(0x00ff00ff00ff00ffull),
           [m1] "s"(first << 1),

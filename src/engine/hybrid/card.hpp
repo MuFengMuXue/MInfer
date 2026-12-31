@@ -206,6 +206,9 @@ struct HybridRunner::Card {
     bool feed_forward_row(const BoundStep &step, const float *input, quant::Activations ready,
                           ActivationLayout ready_layout, float *out);
 
+    // Empty tokens select the single uploaded device token during graph capture.
+    void draft_input(std::span<const uint32_t> tokens, const float *source, bool prefill);
+    void greedy_output(unsigned row, float cap, bool draft);
     void output(unsigned start, unsigned count, float cap);
     void partition(std::span<const uint32_t> targets, LogPartition *host);
     void read(float *host, unsigned count);

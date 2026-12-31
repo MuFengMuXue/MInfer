@@ -133,28 +133,22 @@ void ResidualPath::prepare_rows(Scratch tmp, residual::Weights weights, unsigned
     const size_t full = groups.channels();
     const bool decode_up = decode_buf.values && decode_buf.scales &&
                            residual::decode_up_mixed_supported(groups, weights.up);
-    unsigned row = 0;
-    if (verify && decode_up && quantize_next && weights.down.layout.k == 8192 &&
+    if (verify && n >= 2 && decode_up && quantize_next && weights.down.layout.k == 8192 &&
         weights.down.layout.rows == 260 && quant::dense_supported(weights.down, 1)) {
-        for (; row + 1 < n; row += 2) {
-            auto work = tmp;
-            residual::Workspace pair{work.activations(2 * full), work.take(2 * full),
-                                     work.take(2 * weights.down.layout.rows), nullptr, nullptr};
-            const unsigned offset = row * groups.width;
-            pair.next_input = {decode_buf.values + offset, decode_buf.scales + offset / 32};
-            const auto status =
-                residual::mix_verify(groups, weights, state + row * full, pair, input_ + offset,
-                                     injection + row * groups.count,
-                                     previous ? previous + offset : nullptr, stream, fuse_norm);
-            check(status, rank, "paired HC mixer");
-            for (unsigned i = row; i < row + 2; ++i) {
-                batch_ready_[i] = {decode_buf.values + i * groups.width,
-                                   decode_buf.scales + i * (groups.width / 32)};
-                batch_ready_layout_[i] = ActivationLayout::token_major;
-            }
+        auto work = tmp;
+        residual::Workspace batch{work.activations(n * full), work.take(n * full),
+                                  work.take(n * weights.down.layout.rows), nullptr, nullptr};
+        batch.next_input = decode_buf;
+        check(residual::mix_verify(groups, n, weights, state, batch, input_, injection,
+                                   previous, stream, fuse_norm), rank, "verification HC mixer");
+        for (unsigned i = 0; i < n; ++i) {
+            batch_ready_[i] = {decode_buf.values + i * groups.width,
+                               decode_buf.scales + i * (groups.width / 32)};
+            batch_ready_layout_[i] = ActivationLayout::token_major;
         }
+        return;
     }
-    for (; row < n; ++row) {
+    for (unsigned row = 0; row < n; ++row) {
         float *rows = state + size_t(row) * groups.channels();
         float *mixed = input_ + size_t(row) * groups.width;
         float *injection_row = injection + size_t(row) * groups.count;

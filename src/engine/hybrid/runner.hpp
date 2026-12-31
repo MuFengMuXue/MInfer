@@ -55,7 +55,7 @@ class HybridRunner {
                   std::span<const uint32_t> targets, bool verify,
                   Output output = Output::logits, uint32_t *greedy_token = nullptr,
                   unsigned batch_offset = 0, unsigned slot = 0);
-    bool build_decode_graph(Card &card, int rank, qsa::Selection selection, unsigned slot);
+    bool build_decode_graph(Card &card, int rank, qsa::Selection selection, unsigned slot, bool draft);
     void invalidate_graphs();
 
 public:

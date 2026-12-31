@@ -309,7 +309,7 @@ void inject_normalize_grouped_split(Groups s, unsigned tokens,
     }
 }
 
-// Single token: the grouped [K/128][token][128] layout is contiguous.
+// Token-major for verification, equivalent to grouped layout for a single token.
 // Eight waves update four channels per lane. Only the sum of squares needs
 // the original wave's strided order, so share the updated row for that pass.
 __global__ __launch_bounds__(512)
@@ -318,6 +318,13 @@ void inject_normalize_decode(Groups s, const float *__restrict__ injection,
                               const float *__restrict__ weight, float *__restrict__ output,
                               quant::Activations x, float *inv_out) {
     constexpr unsigned width = 2048;
+    const unsigned t = blockIdx.y;
+    injection += t * 4;
+    block += t * width;
+    residual += t * 4 * width;
+    output += t * 4 * width;
+    x.values += t * 4 * width;
+    x.scales += t * 4 * width / 32;
     __shared__ float4 updated[width / 4];
     __shared__ float inverse;
     const unsigned tid = threadIdx.x, group = blockIdx.x;
@@ -340,7 +347,7 @@ void inject_normalize_decode(Groups s, const float *__restrict__ injection,
         if (!tid) {
             inverse = inv;
             if (inv_out)
-                inv_out[group] = inv;
+                inv_out[t * 4 + group] = inv;
         }
     }
     __syncthreads();

@@ -59,6 +59,35 @@ void Qwen4Mtp::catch_up(std::span<const uint32_t> accepted) {
         run(accepted, 0, false, false);
 }
 
+void HybridRunner::Card::draft_input(std::span<const uint32_t> tokens, const float *source,
+                                     bool prefill) {
+    using core::check;
+    constexpr unsigned channels = model::q4::residual;
+    const unsigned n = tokens.empty() ? 1 : tokens.size();
+    auto tmp = scratch;
+    const auto &b = blocks.at(mtp);
+    const auto eps = attention.rotation.epsilon;
+    auto *e = tmp.take(n * hidden);
+    auto *h = tmp.take(n * channels);
+    auto *eh = tmp.take(2 * n * channels);
+    const auto status = tokens.empty()
+        ? quant::embedding_device(token_table, token_dev, 1, path.input_buffer(), stream)
+        : quant::embedding(token_table, tokens, tmp.take<uint32_t>(n), path.input_buffer(), stream);
+    check(status, rank, "draft embedding");
+    check(rms_norm({hidden, 1, eps}, n, path.input(), b.fp("nextn.enorm"), e, stream),
+          rank, "draft embedding norm");
+    // Prompt position zero has no predecessor. Subsequent pairs are (H[p-1], x[p]).
+    if (prefill)
+        check(hipMemsetAsync(h, 0, channels * sizeof(float), stream), rank, "draft initial hidden");
+    if (n > unsigned(prefill))
+        check(rms_norm({channels, 1, eps}, n - unsigned(prefill), source, b.fp("nextn.hnorm"),
+                       h + unsigned(prefill) * channels, stream), rank, "draft hidden norm");
+    concatenate<<<n * streams, 256, 0, stream>>>(e, h, eh);
+    check(hipGetLastError(), rank, "draft concatenate");
+    Linear{rank, stream, n * streams}.apply(b("nextn.eh_proj"), eh, path.values(),
+                                          tmp.activations(2 * n * channels));
+}
+
 uint32_t Qwen4Mtp::run(std::span<const uint32_t> tokens, unsigned row, bool prefill,
                        bool score, bool recursive) {
     using namespace model::q4;
@@ -67,33 +96,19 @@ uint32_t Qwen4Mtp::run(std::span<const uint32_t> tokens, unsigned row, bool pref
     if (tokens.empty() || tokens.size() > draft.batch || tokens.size() > 4096 / streams ||
         row >= target.batch || tokens.size() > draft.capacity_ - draft.session().position())
         throw std::invalid_argument("invalid MTP input");
-    const unsigned n = tokens.size();
     core::DeviceGuard guard;
-    for (int r : {0, 1}) {
+    for (int r = 0; !recursive && r < 2; ++r) {
         check(hipSetDevice(r), r, "select draft device");
         auto &c = *draft.cards[r];
-        auto tmp = c.scratch;
-        const auto stream = c.stream;
-        const auto &b = c.blocks.at(mtp);
-        const auto eps = c.attention.rotation.epsilon;
-        const float *source = recursive ? c.path.values() : target.cards[r]->path.values() + row * channels;
-        auto *e = tmp.take(n * hidden);
-        auto *h = tmp.take(n * channels);
-        auto *eh = tmp.take(2 * n * channels);
-        check(quant::embedding(c.token_table, tokens, tmp.take<uint32_t>(n), c.path.input_buffer(),
-                               stream), r, "draft embedding");
-        check(rms_norm({hidden, 1, eps}, n, c.path.input(), b.fp("nextn.enorm"), e, stream),
-              r, "draft embedding norm");
-        // Prompt position zero has no predecessor. Subsequent pairs are (H[p-1], x[p]).
-        if (prefill)
-            check(hipMemsetAsync(h, 0, channels * sizeof(float), stream), r, "draft initial hidden");
-        if (n > unsigned(prefill))
-            check(rms_norm({channels, 1, eps}, n - unsigned(prefill), source, b.fp("nextn.hnorm"),
-                           h + unsigned(prefill) * channels, stream), r, "draft hidden norm");
-        concatenate<<<n * streams, 256, 0, stream>>>(e, h, eh);
-        check(hipGetLastError(), r, "draft concatenate");
-        Linear{r, stream, n * streams}.apply(b("nextn.eh_proj"), eh, c.path.values(),
-                                              tmp.activations(2 * n * channels));
+        if (!score)
+            c.draft_input(tokens, target.cards[r]->path.values() + row * channels, prefill);
+        else {
+            // The graph always reads its input from the draft residual. Recursive
+            // proposals already have it there after the preceding decode.
+            check(hipMemcpyAsync(c.path.values(), target.cards[r]->path.values() + row * channels,
+                                 channels * sizeof(float), hipMemcpyDeviceToDevice, c.stream),
+                  r, "stage draft residual");
+        }
     }
     uint32_t pick = 0;
     draft.evaluate(tokens, nullptr, {}, false,

@@ -332,17 +332,17 @@ void bench(int device, Type type, unsigned rows, unsigned k, unsigned tokens) {
 
 // Compare intermediate FP32 values too: small differences in the HC collapse
 // can survive even when both quantized next inputs happen to be identical.
-void check_verify_hc(Type type) {
+void check_verify_hc(Type type, unsigned tokens, bool inject) {
     Sample down(type, 260, 8192, 2, RowPolicy::automatic);
     Sample up(type, 8192, 256, 2, RowPolicy::automatic);
     // Divide the sample's FP16 scales by 32 to keep the sigmoid away from saturation.
     for (auto *sample : {&down, &up})
         for (size_t i = sample->l.scale_offset + 1; i < sample->packed.size(); i += 2)
             sample->packed[i] = char(uint8_t(sample->packed[i]) - 40);
-    Buffer<char> d(down.packed.size()), u(up.packed.size()), scratch(1 << 20);
+    Buffer<char> d(down.packed.size()), u(up.packed.size()), scratch(2 << 20);
     d.upload(down.packed);
     u.upload(up.packed);
-    std::vector<float> x(16384);
+    std::vector<float> x(tokens * 8192);
     unsigned seed = 1337;
     for (auto &v : x) {
         seed = seed * 1664525u + 1013904223u;
@@ -353,34 +353,46 @@ void check_verify_hc(Type type) {
     norm.upload(x);
     const residual::Weights w{norm.ptr, {down.l, d.ptr, d.ptr + down.l.scale_offset},
                               {up.l, u.ptr, u.ptr + up.l.scale_offset}};
-    engine::Scratch tmp{scratch.ptr, 1 << 20};
+    engine::Scratch tmp{scratch.ptr, 2 << 20};
     const Groups g{2048, 4, 1e-6f};
-    auto run = [&](unsigned n, float *r) {
+    Buffer<float> previous(x.size());
+    previous.upload(x);
+    auto run = [&](unsigned n, unsigned row) {
+        auto *r = state.ptr + row * 8192;
+        const float *block = inject ? previous.ptr + row * 2048 : nullptr;
         auto *mixed = tmp.take(n * 2048);
         auto *inj = tmp.take(n * 4);
         residual::Workspace work{tmp.activations(n * 8192), tmp.take(n * 8192), tmp.take(n * 260),
                                  tmp.take(n * 256), tmp.take(n * 8192)};
         work.decode_up = true;
         work.next_input = tmp.activations(n * 2048);
+        if (inject)
+            check(hipMemcpy(inj, x.data() + row * 4, n * 4 * sizeof(float), hipMemcpyHostToDevice));
         if (n == 1)
-            check(residual::mix(g, n, w, r, work, mixed, inj, nullptr));
+            check(residual::mix(g, n, w, r, work, mixed, inj, nullptr, false, inject ? inj : nullptr, block));
         else
-            check(residual::mix_verify(g, w, r, work, mixed, inj, nullptr, nullptr, false));
+            check(residual::mix_verify(g, n, w, r, work, mixed, inj, block, nullptr, false));
         return std::array<const void *, 6>{work.normalized, work.projected, mixed, inj,
                                             work.next_input.scales, work.next_input.values};
     };
-    const auto a = run(1, state.ptr);
-    const auto b = run(1, state.ptr + 8192);
-    const auto pair = run(2, state.ptr);
+    std::vector<std::array<const void *, 6>> reference;
+    for (unsigned t = 0; t < tokens; ++t)
+        reference.push_back(run(1, t));
+    const auto expected_state = state.read(x.size());
+    state.upload(x);
+    const auto batch = run(tokens, 0);
+    if (state.read(x.size()) != expected_state)
+        throw std::runtime_error("HC residual mismatch");
     constexpr size_t bytes[] = {8192 * 4, 260 * 4, 2048 * 4, 4 * 4, 64 * 4, 2048};
-    for (unsigned i = 0; i < pair.size(); ++i) {
+    for (unsigned i = 0; i < batch.size(); ++i) {
         const auto n = bytes[i];
-        std::vector<char> expected(n * 2), actual(n * 2);
-        check(hipMemcpy(expected.data(), a[i], n, hipMemcpyDeviceToHost));
-        check(hipMemcpy(expected.data() + n, b[i], n, hipMemcpyDeviceToHost));
-        check(hipMemcpy(actual.data(), pair[i], n * 2, hipMemcpyDeviceToHost));
+        std::vector<char> expected(n * tokens), actual(n * tokens);
+        for (unsigned t = 0; t < tokens; ++t)
+            check(hipMemcpy(expected.data() + t * n, reference[t][i], n, hipMemcpyDeviceToHost));
+        check(hipMemcpy(actual.data(), batch[i], n * tokens, hipMemcpyDeviceToHost));
         if (actual != expected)
-            throw std::runtime_error("paired HC mismatch at plane " + std::to_string(i));
+            throw std::runtime_error("HC mismatch at plane " + std::to_string(i) +
+                                     " tokens=" + std::to_string(tokens));
     }
 }
 
@@ -465,7 +477,9 @@ int main(int argc, char **argv) {
             return 0;
         if (argc == 2 && std::string_view(argv[1]) == "--verify-hc") {
             for (auto type : {Type::q8, Type::iq4})
-                check_verify_hc(type);
+                for (unsigned n = 2; n <= 8; ++n)
+                    for (bool inject : {false, true})
+                        check_verify_hc(type, n, inject);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-q8") {

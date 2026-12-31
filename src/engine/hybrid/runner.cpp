@@ -722,6 +722,20 @@ void HybridRunner::score(std::span<const uint32_t> tokens, std::span<const uint3
     evaluate(tokens, &result, targets, verify);
 }
 
+void HybridRunner::Card::greedy_output(unsigned row, float cap, bool draft) {
+    if (!draft || !enabled("MINFER_MTP_Q8_HEAD", true) || cap ||
+        !quant::verify_q8_supported(output_weight)) {
+        output(row, 1, cap);
+        return;
+    }
+    const auto *input = path.finish(scratch, final_mixer, row, 1);
+    auto tmp = scratch;
+    const auto x = tmp.activations(shape.hidden);
+    check(quant::quantize(input, x, 1, shape.hidden, stream), rank, "draft head quantization");
+    const quant::MatmulTarget head{&output_weight, scores};
+    check(quant::matmul_shared(x, &head, 1, stream), rank, "draft head");
+}
+
 void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result,
                      std::span<const uint32_t> targets, bool verify, Output output,
                      uint32_t *greedy_token, unsigned batch_offset, unsigned slot) {
@@ -742,7 +756,8 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
     const bool fill = output == Output::draft_fill;
     const bool draft = output == Output::draft || fill;
     const bool greedy_output = !result && (output == Output::greedy || output == Output::draft);
-    const bool graph_eligible = !draft && greedy_output && sharded_greedy && decode_graph && n == 1 && pos != 0;
+    const bool graph_eligible = greedy_output && sharded_greedy && decode_graph && n == 1 && pos != 0 &&
+        (!draft || (pair.p2p() && enabled("MINFER_MTP_DRAFT_GRAPH", true)));
     sess.append(tokens);
     try {
         bool graph_ran = false;
@@ -779,9 +794,9 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                         check(hipStreamSynchronize(cards[r]->stream), r,
                               "drain before graph capture");
                     }
-                    bool built = build_decode_graph(*cards[0], 0, selection, slot);
+                    bool built = build_decode_graph(*cards[0], 0, selection, slot, draft);
                     if (built)
-                        built = build_decode_graph(*cards[1], 1, selection, slot);
+                        built = build_decode_graph(*cards[1], 1, selection, slot, draft);
                     if (built) {
                         graphs_ready = true;
                     } else {
@@ -811,7 +826,6 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                                   r, "upload PLE rows");
                     }
                     bool launched_any = false;
-                    bool launched[2] = {false, false};
                     int failed_rank = -1;
                     for (int r : {0, 1}) {
                         check(hipSetDevice(r), r, "select graph launch device");
@@ -822,7 +836,6 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                             failed_rank = r;
                             break;
                         }
-                        launched[r] = true;
                         launched_any = true;
                     }
                     if (failed_rank >= 0) {
@@ -853,11 +866,15 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
             }
         }
         if (!graph_ran) {
-            for (int r = 0; !draft && r < 2; ++r) {
+            for (int r = 0; !fill && r < 2; ++r) {
                 check(hipSetDevice(r), r, "select embedding device");
                 auto &card = *cards[r];
-                card.path.embed(card.scratch, card.token_table, tokens);
-                card.scale_embedding(n, embedding_scale);
+                if (draft)
+                    card.draft_input(tokens, card.path.values(), false);
+                else {
+                    card.path.embed(card.scratch, card.token_table, tokens);
+                    card.scale_embedding(n, embedding_scale);
+                }
             }
             std::array<const float *, 2> pending_block{};
             std::array<const uint16_t *, 2> pending_peer{};
@@ -982,19 +999,7 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                 for (int r : {0, 1}) {
                     check(hipSetDevice(r), r, "select output device");
                     auto &card = *cards[r];
-                    if (draft && enabled("MINFER_MTP_Q8_HEAD", true) &&
-                        !plan.final_logit_cap() && quant::verify_q8_supported(card.output_weight)) {
-                        const auto *input = card.path.finish(card.scratch, card.final_mixer, n - 1, 1);
-                        auto tmp = card.scratch;
-                        const auto x = tmp.activations(shape.hidden);
-                        check(quant::quantize(input, x, 1, shape.hidden, card.stream),
-                              r, "draft head quantization");
-                        // Use the four-row Q8 GEMV over the full vocabulary shard.
-                        const quant::MatmulTarget head{&card.output_weight, card.scores};
-                        check(quant::matmul_shared(x, &head, 1, card.stream), r, "draft head");
-                    } else {
-                        card.output(n - 1, 1, plan.final_logit_cap());
-                    }
+                    card.greedy_output(n - 1, plan.final_logit_cap(), draft);
                     card.greedy_candidate();
                 }
             } else {

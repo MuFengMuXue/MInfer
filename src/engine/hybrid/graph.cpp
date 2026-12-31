@@ -77,11 +77,15 @@ bool capture_graph(auto &card, auto &slot, int rank, qsa::Selection selection, a
 } // namespace
 
 bool HybridRunner::build_decode_graph(Card &card, int rank, qsa::Selection selection,
-                                      unsigned physical_slot) {
+                                      unsigned physical_slot, bool draft) {
     auto &slot = card.graphs.at(physical_slot)[size_t(selection)];
     return capture_graph(card, slot, rank, selection, [&] {
-        card.path.embed_device(card.token_table, card.token_dev, 1);
-        card.scale_embedding(1, embedding_scale);
+        if (draft)
+            card.draft_input({}, card.path.values(), false);
+        else {
+            card.path.embed_device(card.token_table, card.token_dev, 1);
+            card.scale_embedding(1, embedding_scale);
+        }
         const auto steps = plan.steps();
         const float *pending_block = nullptr;
         const uint16_t *pending_peer = nullptr;
@@ -142,7 +146,7 @@ bool HybridRunner::build_decode_graph(Card &card, int rank, qsa::Selection selec
             }
         }
         check(hipSetDevice(rank), rank, "select graph output device");
-        card.output(0, 1, plan.final_logit_cap());
+        card.greedy_output(0, plan.final_logit_cap(), draft);
         card.greedy_launch();
     });
 }

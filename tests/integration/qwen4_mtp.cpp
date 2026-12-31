@@ -1,6 +1,7 @@
 #include "engine/hybrid/qwen4_mtp.hpp"
 #include "models/qwen4_moe/config.hpp"
 #include "tokenizer/tokenizer.hpp"
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <iostream>
@@ -12,8 +13,39 @@ static double ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// Force both outcomes from the same prefix, independently of draft accuracy.
+// Check the complete two-rank mutable history, not just the winning token.
+static void check_commits(engine::HybridRunner &base, engine::HybridRunner &verify,
+                          std::span<const uint32_t> prompt) {
+    const auto input = base.append_greedy(prompt);
+    if (verify.append_greedy(prompt) != input)
+        throw std::runtime_error("initial prediction mismatch");
+    const auto next = base.append_greedy({&input, 1});
+    std::vector<char> expected(base.session().checkpoint_bytes()), actual(expected.size());
+    auto compare = [&] {
+        auto &a = base.session();
+        auto &b = verify.session();
+        if (a.position() != b.position() || !std::ranges::equal(a.recent(), b.recent()))
+            throw std::runtime_error("verification prefix mismatch");
+        a.save_history(expected);
+        b.save_history(actual);
+        if (actual != expected)
+            throw std::runtime_error("verification history mismatch at position " +
+                                     std::to_string(a.position()));
+    };
+    const auto wrong = (next + 1) % model::q4::vocab;
+    if (verify.verify_pair({input, wrong})[0] != next)
+        throw std::runtime_error("forced rejection mismatch");
+    compare();
+    verify.session().restore();
+    const auto bonus = base.append_greedy({&next, 1});
+    if (verify.verify_pair({input, next}) != std::array{next, bonus})
+        throw std::runtime_error("forced acceptance mismatch");
+    compare();
+    std::cerr << "forced_reject_undo_accept=ok history_bytes=" << expected.size() << '\n';
+}
+
 // Compare complete speculative generations with an independent greedy session.
-// The replay on rejection is a correctness baseline until partial commits are available.
 int main(int argc, char **argv) try {
     if (argc < 5)
         throw std::invalid_argument("usage: MInfer-mtp-probe MODEL PLE STEPS PROMPT [PROMPT ...]");
@@ -45,6 +77,11 @@ int main(int argc, char **argv) try {
         return engine::HybridRunner(weights, model::q4::configure(plan.meta, options.context, batch),
                                     options.context, batch);
     };
+    {
+        auto base = make_runner();
+        auto verify = make_runner();
+        check_commits(base, verify, prompts.front());
+    }
     for (auto &prompt : prompts) {
         std::vector<uint32_t> reference;
         double decode_ms = 0;
@@ -100,11 +137,7 @@ int main(int argc, char **argv) try {
                 consume(picks[1]);
                 row = 1;
             } else {
-                target.session().restore();
-                auto next = target.append_greedy({&input, 1});
-                if (picks[0] != next)
-                    throw std::runtime_error("first verification row differs from replay");
-                consume(next);
+                consume(picks[0]);
                 row = 0;
             }
         }

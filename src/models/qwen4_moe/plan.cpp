@@ -51,7 +51,8 @@ SessionLayout q4::session_layout(unsigned capacity, const ExecutionPlan &plan, u
         if (flags & ple_history) {
             slot.taps = ple_taps;
             slot.dilation = ngram;
-            slot.ple_ring = reserve(layout.history_bytes, (ple_taps - 1) * ngram * residual * sizeof(float));
+            slot.ple_bytes = (ple_taps - 1) * ngram * residual * sizeof(float);
+            slot.ple_ring = reserve(layout.history_bytes, slot.ple_bytes);
         }
         if ((flags & index) && pools > index_top_k / pool_size) {
             slot.group = pool_size;

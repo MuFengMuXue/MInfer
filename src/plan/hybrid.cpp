@@ -8,6 +8,7 @@ void HybridShape::reserve_gdn(SessionLayout &layout, LayerStorage &slot) const {
     layout.history_bytes += size_t(taps - 1) * conv() / 2 * sizeof(float);
     slot.recurrence = layout.history_bytes;
     layout.history_bytes += size_t(value_heads / 2) * state * state * sizeof(float);
+    slot.gdn_bytes = layout.history_bytes - slot.convolution;
 }
 
 attention::Options HybridShape::attention_options(const Metadata &meta, std::string_view arch) const {

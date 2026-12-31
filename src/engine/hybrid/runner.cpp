@@ -350,6 +350,7 @@ std::array<uint32_t, 2> HybridRunner::verify_pair(std::array<uint32_t, 2> tokens
     const std::array ple_rows{std::vector<uint32_t>(ids.begin(), mid),
                               std::vector<uint32_t>(mid, ids.end())};
     std::array<uint32_t, 2> picks;
+    sess.prepare_pair();
     sess.append(tokens);
     try {
         // Both rows use the same history. Within each layer row 0 must run first.
@@ -361,10 +362,14 @@ std::array<uint32_t, 2> HybridRunner::verify_pair(std::array<uint32_t, 2> tokens
                 throw std::runtime_error("nonfinite verification logits");
             picks[i] = greedy_choice(a, b);
         }
-        sess.commit_prepared();
+        if (picks[0] == tokens[1])
+            sess.commit_prepared();
+        else
+            sess.commit_first(tokens[0]);
     } catch (...) {
         pair.reset_slots();
-        sess.restore();
+        if (sess.phase == Session::Phase::pending)
+            sess.restore();
         throw;
     }
     pair.reset_slots();
@@ -463,6 +468,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                         const auto state = sessions_[slots[i]]->layer(r, step.state_id);
                         card.apply_ple_row(card.bound.at(si), state.ple, positions[i],
                                            ple_rows[i], i);
+                        if (causal && i == 0)
+                            session().capture_first(r, step.state_id, true);
                     }
                 }
             }
@@ -490,9 +497,11 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                     if (ffn)
                         published = card.feed_forward_row(bound, input, ready, ready_layout,
                                                           out);
-                    else if (spec.attention == model::Attention::gdn)
+                    else if (spec.attention == model::Attention::gdn) {
                         published = card.recurrent_row(bound, state.gdn, input, ready, out);
-                    else
+                        if (causal && i == 0)
+                            session().capture_first(r, step.state_id, false);
+                    } else
                         published = card.attend_row(bound, state, positions[i], input, ready,
                                                     out);
                     if (published)

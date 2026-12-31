@@ -75,7 +75,7 @@ public:
     // available through append(). The selection matches the CPU path exactly.
     uint32_t append_greedy(std::span<const uint32_t> tokens, unsigned batch_offset = 0,
                            unsigned slot = 0);
-    // Same sequence, two causal positions. Commits both rows as one append.
+    // Same sequence, two causal positions. Commits row 0 and only a matching draft.
     std::array<uint32_t, 2> verify_pair(std::array<uint32_t, 2> tokens);
     // Multi-sequence Decode: one trunk traversal, one FP32 TP2 reduction per
     // branch, per-row history updates and B independent vocabulary candidates.

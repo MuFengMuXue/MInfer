@@ -45,7 +45,7 @@ public:
     Session &operator=(const Session &) = delete;
 
     size_t device_bytes() const {
-        return 2 * layout.history_bytes + layout.kv_bytes + layout.index_bytes;
+        return (cards[0].first ? 3 : 2) * layout.history_bytes + layout.kv_bytes + layout.index_bytes;
     }
     unsigned position() const { return prefix[active].position; }
     std::span<const uint32_t> recent() const { return prefix[active].recent; }
@@ -68,12 +68,19 @@ public:
     void resume(std::span<const char> host, std::span<const uint32_t> tokens);
 
 private:
+    friend class HybridRunner;
+    // Verification uses one extra history plane, allocated only on first use.
+    void prepare_pair();
+    void capture_first(unsigned rank, unsigned id, bool ple);
+    void commit_first(uint32_t token);
     struct Prefix {
         unsigned position{};
         std::vector<uint32_t> recent;
     };
     struct Card {
         char *storage{};
+        char *first{};
+        size_t captured{};
     };
     model::SessionLayout layout;
     model::CheckpointLayout checkpoint;
@@ -84,6 +91,7 @@ private:
     unsigned active{};
     enum class Phase { ready, pending, committed, failed };
     Phase phase = Phase::ready;
+    Prefix next_prefix(std::span<const uint32_t> tokens) const;
     void init_storage();
     template <class Host, class Issue>
     void transfer_rank(int rank, unsigned position, Host *host, Issue &&issue) const;

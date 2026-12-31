@@ -14,6 +14,7 @@ namespace minfer::model {
 // occupy separate regions so that only mutable history needs a backup.
 struct LayerStorage {
     size_t convolution{}, recurrence{}, ple_ring{};
+    size_t gdn_bytes{}, ple_bytes{};
     unsigned taps{}, dilation{};
     bool recurrent{};
     size_t key{}, value{}, key_scales{}, value_scales{};

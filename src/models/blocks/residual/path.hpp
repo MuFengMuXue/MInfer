@@ -19,8 +19,8 @@ class ResidualPath {
     float *state{}, *input_{}, *injection{};
     quant::Activations grouped{}, ready{}, decode_buf{};
     ActivationLayout ready_layout_{ActivationLayout::none};
-    std::array<quant::Activations, 4> batch_ready_{};
-    std::array<ActivationLayout, 4> batch_ready_layout_{};
+    std::array<quant::Activations, 8> batch_ready_{};
+    std::array<ActivationLayout, 8> batch_ready_layout_{};
 
     void normalize(Scratch tmp, residual::Weights weights, unsigned start, unsigned n,
                    bool final, const float *previous, const uint16_t *previous_peer,

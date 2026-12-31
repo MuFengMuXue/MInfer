@@ -339,44 +339,52 @@ uint32_t HybridRunner::append_greedy(std::span<const uint32_t> tokens, unsigned 
 }
 
 
-std::array<uint32_t, 2> HybridRunner::verify_pair(std::array<uint32_t, 2> tokens) {
-    if (parallel_ != 1 || batch < 2 || hash.heads.empty())
-        throw std::invalid_argument("pair verification requires single-sequence Qwen4 and batch >= 2");
+std::vector<uint32_t> HybridRunner::verify_tokens(std::span<const uint32_t> tokens, unsigned limit) {
+    if (!limit || parallel_ != 1 || tokens.size() < 2 || tokens.size() > max_verify ||
+        tokens.size() > batch || hash.heads.empty())
+        throw std::invalid_argument("verification requires single-sequence Qwen4 and 2..8 rows within batch");
+    const unsigned B = tokens.size();
     core::DeviceGuard guard;
     pair.check_decode();
     pair.reset_slots();
     auto &sess = session();
     const unsigned pos = sess.position();
     const auto ids = hash.rows(sess.recent(), tokens);
-    const auto mid = ids.begin() + hash.heads.size();
-    const std::array ple_rows{std::vector<uint32_t>(ids.begin(), mid),
-                              std::vector<uint32_t>(mid, ids.end())};
-    std::array<uint32_t, 2> picks;
-    // A distinct mailbox keeps the two-row stride and sequence independent of
-    // single-token graph replay. Allocate only for P2P verification.
+    std::vector<std::vector<uint32_t>> ple_rows;
+    std::vector<unsigned> positions(B);
+    std::vector<uint32_t> picks(B);
+    for (unsigned i = 0; i < B; ++i) {
+        const auto start = ids.begin() + i * hash.heads.size();
+        ple_rows.emplace_back(start, start + hash.heads.size());
+        positions[i] = pos + i;
+    }
+    sess.prepare_verify(B);
+    // Keep the mailbox stride independent of single-token graph replay.
     if (!verify_exchange && pair.p2p() && core::decode_enabled() &&
         enabled("MINFER_MTP_MAILBOX", true)) {
-        const unsigned words = 2 * shape.hidden;
+        const unsigned words = B * shape.hidden;
         verify_exchange = std::make_unique<core::Pair>(Link::p2p, words, streams_.array(), words);
     }
     if (verify_exchange)
         verify_exchange->check_decode();
-    sess.prepare_pair();
     sess.append(tokens);
     try {
-        // Both rows use the same history. Within each layer row 0 must run first.
-        run_rows(std::array{0u, 0u}, std::array{pos, pos + 1}, tokens, ple_rows, true);
-        for (unsigned i = 0; i < 2; ++i) {
+        run_rows(std::vector<unsigned>(B), positions, tokens, ple_rows, true);
+        for (unsigned i = 0; i < B; ++i) {
             const auto a = cards[0]->candidate_host[i];
             const auto b = cards[1]->candidate_host[i];
             if (a.nonfinite || b.nonfinite)
                 throw std::runtime_error("nonfinite verification logits");
             picks[i] = greedy_choice(a, b);
         }
-        if (picks[0] == tokens[1])
+        unsigned keep = 1;
+        while (keep < B && keep < limit && tokens[keep] == picks[keep - 1])
+            ++keep;
+        if (keep == B)
             sess.commit_prepared();
         else
-            sess.commit_first(tokens[0]);
+            sess.commit_prefix(tokens.first(keep));
+        picks.resize(keep);
     } catch (...) {
         pair.reset_slots();
         if (sess.phase == Session::Phase::pending)
@@ -464,7 +472,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
         replay_verify(positions, inputs, ple_rows))
         return;
     const bool paired_hc = causal && enabled("MINFER_MTP_HC", true);
-    const bool paired = causal && B == 2 && enabled("MINFER_MTP_GEMV", true);
+    const bool verify_moe = causal && enabled("MINFER_MTP_MOE", true);
+    const bool shared_q8 = causal && enabled("MINFER_MTP_GEMV", true);
     std::array<const float *, 2> pending_block{};
     const auto steps = plan.steps();
     for (int r = first; r < end; ++r) {
@@ -494,8 +503,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                             card.apply_ple_device(card.bound.at(si), state.ple, card.position_dev + i, i);
                         else
                             card.apply_ple_row(card.bound.at(si), state.ple, positions[i], ple_rows[i], i);
-                        if (causal && i == 0)
-                            session().capture_first(r, step.state_id, true);
+                        if (causal && i + 1 < B)
+                            session().capture_row(r, step.state_id, true, i);
                     }
                 }
             }
@@ -512,18 +521,33 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                 check(hipSetDevice(r), r, "select batch block device");
                 auto &card = *cards[r];
                 const auto &bound = card.bound.at(si);
-                GdnPair projected;
+                if (verify_moe && ffn && spec.ffn == model::FeedForward::moe && spec.top_k == 8 &&
+                    card.path.ready_layout_row(0) == ActivationLayout::token_major) {
+                    auto tmp = card.scratch;
+                    moe::VerifyWorkspace work{
+                        tmp.take(B * 256), tmp.take(B), tmp.take(B * 8), tmp.take<unsigned>(B * 8),
+                        tmp.take<unsigned long long>(B * 8), tmp.take(B * 2048), tmp.take(B * 256),
+                        tmp.activations(B * 2048), tmp.activations(B * 256)};
+                    const auto status = moe::verify(bound.moe, work, card.path.input(),
+                                                    card.path.ready_row(0), out_ptr[r], B, card.stream);
+                    if (status != hipErrorNotSupported) {
+                        check(status, r, "verification MoE");
+                        continue;
+                    }
+                }
+                GdnVerify projected;
                 const Linear single{r, card.stream, 1};
-                if (paired && !ffn && spec.attention == model::Attention::gdn &&
-                    projected.project(single, card.scratch, bound.gdn,
-                                      card.path.ready_row(0), card.path.ready_row(1))) {
+                if (shared_q8 && !ffn && spec.attention == model::Attention::gdn &&
+                    projected.project(single, card.scratch, bound.gdn, card.path.ready_row(0), B)) {
                     const gdn::Shape local{shape.key_heads / 2, shape.value_heads / 2,
                                            card.path.shape().epsilon, shape.gdn_gate};
                     const auto state = session().layer(r, step.state_id).gdn;
-                    projected.finish(0, single, local, bound.gdn, state, card.gdn_scan, out_ptr[r]);
-                    session().capture_first(r, step.state_id, false);
-                    projected.finish(1, single, local, bound.gdn, state, card.gdn_scan,
-                                     out_ptr[r] + shape.hidden);
+                    for (unsigned i = 0; i < B; ++i) {
+                        projected.finish(i, single, local, bound.gdn, state, card.gdn_scan,
+                                         out_ptr[r] + i * shape.hidden);
+                        if (i + 1 < B)
+                            session().capture_row(r, step.state_id, false, i);
+                    }
                     continue;
                 }
                 for (unsigned i = 0; i < B; ++i) {
@@ -539,8 +563,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                                                           out);
                     else if (spec.attention == model::Attention::gdn) {
                         published = card.recurrent_row(bound, state.gdn, input, ready, out);
-                        if (causal && i == 0)
-                            session().capture_first(r, step.state_id, false);
+                        if (causal && i + 1 < B)
+                            session().capture_row(r, step.state_id, false, i);
                     } else
                         published = card.attend_row(bound, state, positions[i], input, ready,
                                                     out, capturing ? card.position_dev + i : nullptr,
@@ -569,18 +593,19 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
     for (int r = first; r < end; ++r) {
         check(hipSetDevice(r), r, "select batch output device");
         auto &card = *cards[r];
-        if (paired && !plan.final_logit_cap() && quant::verify_q8_supported(card.output_weight)) {
+        if (shared_q8 && !plan.final_logit_cap() && quant::verify_q8_supported(card.output_weight)) {
             auto tmp = card.scratch;
-            const auto a = tmp.activations(shape.hidden);
-            const auto b = tmp.activations(shape.hidden);
-            for (unsigned i = 0; i < 2; ++i) {
+            const auto a = tmp.activations(B * shape.hidden);
+            for (unsigned i = 0; i < B; ++i) {
                 const auto *input = card.path.finish(tmp, card.final_mixer, i, 1);
-                check(quant::quantize(input, i ? b : a, 1, shape.hidden, card.stream),
+                const quant::Activations row{a.values + i * shape.hidden,
+                                             a.scales + i * (shape.hidden / 32)};
+                check(quant::quantize(input, row, 1, shape.hidden, card.stream),
                       r, "verification head quantization");
             }
-            check(quant::verify_q8(card.output_weight, a, b, card.scores, card.stream),
-                  r, "paired vocabulary projection");
-            card.greedy_rows(2);
+            check(quant::verify_q8(card.output_weight, a, B, card.scores, card.stream),
+                  r, "verification vocabulary projection");
+            card.greedy_rows(B);
         } else if (causal) {
             for (unsigned i = 0; i < B; ++i) {
                 card.output(i, 1, plan.final_logit_cap());

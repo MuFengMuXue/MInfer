@@ -148,7 +148,7 @@ struct HybridRunner::Card {
         size_t captured_history{};
     };
     static constexpr unsigned max_parallel = 4;
-    std::array<std::array<GraphSlot, size_t(qsa::Selection::count)>, max_parallel + 1> graphs{}; // Last slot is for two-row verification.
+    std::array<std::array<GraphSlot, size_t(qsa::Selection::count)>, max_parallel + 1> graphs{}; // Last slot is for causal verification.
     bool graph_broken{};
     moe::FusedDecodeBuffers fused{};
     void *fused_storage{};

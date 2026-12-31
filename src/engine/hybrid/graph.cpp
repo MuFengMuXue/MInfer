@@ -151,8 +151,8 @@ bool HybridRunner::replay_verify(std::span<const unsigned> positions, std::span<
                                  std::span<const std::vector<uint32_t>> ple_rows) {
     const auto index = cards[0]->index;
     const auto selection = qsa::decode_selection(index, positions[0]);
-    // A pair crossing a QSA dispatch threshold uses ordinary submission.
-    if (selection != qsa::decode_selection(index, positions[1]))
+    // A batch crossing a QSA dispatch threshold uses ordinary submission.
+    if (selection != qsa::decode_selection(index, positions.back()))
         return false;
     const auto variant = size_t(selection);
     auto &sess = session();
@@ -163,7 +163,7 @@ bool HybridRunner::replay_verify(std::span<const unsigned> positions, std::span<
             return false;
         if (!slot.ready) {
             const bool ok = capture_graph(card, slot, r, selection, [&] {
-                run_rows(std::array{0u, 0u}, positions, inputs, ple_rows, true, r, selection);
+                run_rows(std::vector<unsigned>(inputs.size()), positions, inputs, ple_rows, true, r, selection);
                 slot.captured_history = sess.cards[r].captured;
             });
             // Recording enqueues no writes. Reset accounting before fallback or launch.
@@ -175,7 +175,7 @@ bool HybridRunner::replay_verify(std::span<const unsigned> positions, std::span<
     for (int r : {0, 1}) {
         auto &card = *cards[r];
         check(hipSetDevice(r), r, "select verify parameters");
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < inputs.size(); ++i) {
             if (ple_rows[i].size() != card.ple_rows_capacity)
                 throw std::logic_error("invalid verification PLE rows");
             card.token_host[i] = inputs[i];
@@ -187,9 +187,9 @@ bool HybridRunner::replay_verify(std::span<const unsigned> positions, std::span<
             check(hipMemcpyAsync(dev, host, count * sizeof(*host), hipMemcpyHostToDevice,
                                  card.stream), r, "upload verify parameters");
         };
-        upload(card.token_dev, card.token_host, 2);
-        upload(card.position_dev, card.position_host, 2);
-        upload(card.ple_rows_dev, card.ple_rows_host, 2 * card.ple_rows_capacity);
+        upload(card.token_dev, card.token_host, inputs.size());
+        upload(card.position_dev, card.position_host, inputs.size());
+        upload(card.ple_rows_dev, card.ple_rows_host, inputs.size() * card.ple_rows_capacity);
     }
     for (int r : {0, 1}) {
         auto &card = *cards[r];

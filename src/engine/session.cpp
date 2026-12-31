@@ -97,9 +97,9 @@ void Session::release() noexcept {
         auto &card = cards[r];
         if (hipSetDevice(r) != hipSuccess)
             continue;
-        if (card.first)
-            (void)hipFree(card.first);
-        card.first = nullptr;
+        if (card.snapshots)
+            (void)hipFree(card.snapshots);
+        card.snapshots = nullptr;
         if (card.storage)
             (void)hipFree(card.storage);
         card.storage = nullptr;
@@ -119,49 +119,62 @@ Session::Prefix Session::next_prefix(std::span<const uint32_t> tokens) const {
     return next;
 }
 
-void Session::prepare_pair() {
+void Session::rewind_positional(unsigned pos) {
+    if (!available() || pos > position() || layout.history_bytes || layout.recent_tokens ||
+        !checkpoint.rings.empty())
+        throw std::logic_error("cannot rewind non-positional state");
+    prefix[active].position = pos;
+    phase = Phase::ready;
+}
+
+void Session::prepare_verify(unsigned width) {
+    if (width < 2 || (planes && planes != width - 1))
+        throw std::invalid_argument("verification width must stay fixed per session");
+    planes = width - 1;
     if (!available() || !layout.history_bytes || !checkpoint.rings.empty())
         throw std::logic_error("verification requires mutable history and positional KV");
     core::DeviceGuard guard;
     for (int r : {0, 1}) {
         auto &card = cards[r];
-        if (!card.first) {
+        if (!card.snapshots) {
             check(hipSetDevice(r), r, "select verification device");
-            check(hipMalloc(&card.first, layout.history_bytes), r, "allocate first-row history");
+            check(hipMalloc(&card.snapshots, planes * layout.history_bytes), r, "allocate verification history");
         }
         card.captured = 0;
     }
     guard.restore();
 }
 
-// Called on the layer's rank stream after row zero and before row one mutates it.
+// Called on the layer's rank stream before the next row mutates its history.
 // PLE and GDN can share a layer but update their histories at different points.
-void Session::capture_first(unsigned rank, unsigned id, bool ple) {
+void Session::capture_row(unsigned rank, unsigned id, bool ple, unsigned row) {
     auto &card = cards.at(rank);
     const auto &slot = layout.layers.at(id);
     const size_t offset = ple ? slot.ple_ring : slot.convolution;
     const size_t bytes = ple ? slot.ple_bytes : slot.gdn_bytes;
-    if (phase != Phase::pending || !card.first || !bytes || offset > layout.history_bytes ||
+    if (phase != Phase::pending || !card.snapshots || row >= planes || !bytes || offset > layout.history_bytes ||
         bytes > layout.history_bytes - offset)
-        throw std::logic_error("invalid first-row history range");
-    check(hipMemcpyAsync(card.first + offset, card.storage + offset, bytes,
-                         hipMemcpyDeviceToDevice, stream(rank)), rank, "capture first-row history");
+        throw std::logic_error("invalid verification history range");
+    check(hipMemcpyAsync(card.snapshots + row * layout.history_bytes + offset, card.storage + offset, bytes,
+                         hipMemcpyDeviceToDevice, stream(rank)), rank, "capture verification history");
     card.captured += bytes;
 }
 
 // Keep the original append backup intact so restore() can still undo this commit.
 // The rejected KV and QSA tail is outside the new prefix and overwritten on reuse.
-void Session::commit_first(uint32_t token) {
-    if (phase != Phase::pending || prefix[1 - active].position != position() + 2 ||
-        cards[0].captured != layout.history_bytes || cards[1].captured != layout.history_bytes)
-        throw std::logic_error("incomplete first-row history");
-    auto next = next_prefix({&token, 1});
+void Session::commit_prefix(std::span<const uint32_t> tokens) {
+    if (phase != Phase::pending || tokens.empty() || tokens.size() > planes ||
+        prefix[1 - active].position != position() + planes + 1 ||
+        cards[0].captured != planes * layout.history_bytes || cards[1].captured != planes * layout.history_bytes)
+        throw std::logic_error("incomplete verification history");
+    auto next = next_prefix(tokens);
     core::DeviceGuard guard;
     for (int r : {0, 1}) {
         auto &card = cards[r];
         check(hipSetDevice(r), r, "select verification device");
-        check(hipMemcpyAsync(card.storage, card.first, layout.history_bytes,
-                             hipMemcpyDeviceToDevice, stream(r)), r, "restore first-row history");
+        check(hipMemcpyAsync(card.storage, card.snapshots + (tokens.size() - 1) * layout.history_bytes,
+                             layout.history_bytes,
+                             hipMemcpyDeviceToDevice, stream(r)), r, "restore verification history");
     }
     guard.restore();
     prefix[1 - active] = std::move(next);

@@ -88,7 +88,9 @@ HybridConfig q4::configure_mtp(const Metadata &meta, unsigned capacity, unsigned
         weights[mtp] = layer(mtp);
         return ExecutionPlan(weights, std::array{LayerUse{mtp, 0}});
     }();
-    return {draft_shape, plan, session_layout(capacity, plan, batch), local_attention(meta),
+    auto storage = session_layout(capacity, plan, batch);
+    storage.recent_tokens = 0; // No PLE in the draft layer.
+    return {draft_shape, plan, std::move(storage), local_attention(meta),
             320u << 10, "ffn_norm", indexer(meta), {}, experts, top_k};
 }
 

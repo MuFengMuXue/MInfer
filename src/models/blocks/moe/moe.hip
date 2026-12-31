@@ -1,6 +1,6 @@
 #include "models/blocks/moe/moe.hpp"
 #include "kernels/moe/routing.hip.hpp"
-#include "kernels/moe/decode_gate_up.hip.hpp"
+#include "kernels/moe/verify.hip.hpp"
 #include "kernels/moe/grouping.hip.hpp"
 #include "kernels/moe/combine.hip.hpp"
 #include "kernels/gemm/projection_lds.hip.hpp"
@@ -90,6 +90,49 @@ bool decode_select_shared_supported(const Weights &w, unsigned tokens, unsigned 
     return quant::dense_supported(w.shared.gate, tokens) &&
            quant::dense_supported(w.shared.up, tokens) &&
            quant::dense_supported(w.shared.down, tokens);
+}
+
+hipError_t verify(const Weights &w, VerifyWorkspace tmp, const float *input,
+                  quant::Activations ready, float *output, unsigned tokens, hipStream_t stream) {
+    const auto &r = w.routed;
+    const auto &s = w.shared;
+    const quant::Routing routes{tmp.ids, nullptr, 256, 8, 8};
+    const char *dpp = std::getenv("MINFER_MOE_GATE_UP_DPP");
+    if (tokens < 2 || tokens > 8 || !ready.values || !ready.scales || w.router_input ||
+        (dpp && std::string_view(dpp) == "0") || !decode_select_shared_supported(w, 1, 8, 2048) ||
+        !w.shared_gate.payload || w.shared_gate.layout.rows != 1 || w.shared_gate.layout.k != 2048 ||
+        r.policy != ffn::Policy{} || s.policy != ffn::Policy{} ||
+        r.gate.layout.type != quant::Type::iq4 || r.gate.layout.rows != 256 * 256 ||
+        !quant::grouped_swiglu_decode_fp32_supported(r.gate, r.up, ready, tmp.routed, routes) ||
+        r.down.layout.type != quant::Type::iq4 || r.down.layout.k != 256 ||
+        r.down.layout.rows != 256 * 2048 || !quant::dense_supported(r.down, 1))
+        return hipErrorNotSupported;
+    const auto valid_router = [](const quant::Binding &b) {
+        return b.payload && b.layout.type == quant::Type::f32 && b.layout.payload_stride >= 2048 * 4 &&
+               b.layout.payload_stride % 4 == 0 && reinterpret_cast<uintptr_t>(b.payload) % 4 == 0;
+    };
+    if (!valid_router(w.router) || !valid_router(w.shared_gate))
+        return hipErrorNotSupported;
+    verify_router_shared<<<dim3(65, tokens), 512, 0, stream>>>(
+        w.router, w.shared_gate, s.gate, s.up, input, ready, tmp.logits, tmp.shared_logits, tmp.shared);
+    auto status = hipGetLastError();
+    if (status != hipSuccess)
+        return status;
+    verify_routes<<<1, tokens * 64, 0, stream>>>(tmp.logits, tmp.ids, tmp.probability, tmp.masks);
+    if ((status = hipGetLastError()) != hipSuccess)
+        return status;
+    verify_gate_up<<<dim3(32, tokens * 8), 512, 0, stream>>>(
+        r.gate, r.up, ready, tmp.ids, tmp.masks, tmp.routed);
+    if ((status = hipGetLastError()) != hipSuccess)
+        return status;
+    status = quant::quantize_pair(tmp.routed, tmp.routed_hidden, tokens * 64,
+                                  tmp.shared, tmp.shared_hidden, tokens * 8, stream);
+    if (status != hipSuccess)
+        return status;
+    decode_down_combine<true><<<dim3(256, tokens), 576, 0, stream>>>(
+        r.down, s.down, tmp.routed_hidden, tmp.shared_hidden, tmp.ids, tmp.probability,
+        tmp.shared_logits, 2048, output, nullptr, false);
+    return hipGetLastError();
 }
 
 hipError_t apply(const Weights &w, Workspace tmp, const float *input, float *output,

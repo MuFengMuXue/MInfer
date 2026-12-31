@@ -54,6 +54,18 @@ struct Workspace {
     unsigned batch_offset = 0; // Already computed rows of the same logical batch.
 };
 
+struct VerifyWorkspace {
+    float *logits, *shared_logits, *probability;
+    unsigned *ids;
+    unsigned long long *masks;
+    float *routed, *shared;
+    quant::Activations routed_hidden, shared_hidden;
+};
+
+// Qwen4 TP2 only. Unsupported layouts fall back before any work is enqueued.
+hipError_t verify(const Weights &w, VerifyWorkspace tmp, const float *input,
+                  quant::Activations ready, float *output, unsigned tokens, hipStream_t stream);
+
 // Whether standard single-token Decode can fuse Top-8 route selection and
 // shared-expert Gate/Up on one stream using already-quantized FFN input.
 bool decode_select_shared_supported(const Weights &weights, unsigned tokens, unsigned top_k,

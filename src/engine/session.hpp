@@ -45,7 +45,7 @@ public:
     Session &operator=(const Session &) = delete;
 
     size_t device_bytes() const {
-        return (cards[0].first ? 3 : 2) * layout.history_bytes + layout.kv_bytes + layout.index_bytes;
+        return (planes + 2) * layout.history_bytes + layout.kv_bytes + layout.index_bytes;
     }
     unsigned position() const { return prefix[active].position; }
     std::span<const uint32_t> recent() const { return prefix[active].recent; }
@@ -69,17 +69,20 @@ public:
 
 private:
     friend class HybridRunner;
-    // Verification uses one extra history plane, allocated only on first use.
-    void prepare_pair();
-    void capture_first(unsigned rank, unsigned id, bool ple);
-    void commit_first(uint32_t token);
+    friend class Qwen4Mtp;
+    void rewind_positional(unsigned pos);
+    // One snapshot per possible partial commit. Captured graphs retain these addresses.
+    unsigned planes{};
+    void prepare_verify(unsigned width);
+    void capture_row(unsigned rank, unsigned id, bool ple, unsigned row);
+    void commit_prefix(std::span<const uint32_t> tokens);
     struct Prefix {
         unsigned position{};
         std::vector<uint32_t> recent;
     };
     struct Card {
         char *storage{};
-        char *first{};
+        char *snapshots{};
         size_t captured{};
     };
     model::SessionLayout layout;

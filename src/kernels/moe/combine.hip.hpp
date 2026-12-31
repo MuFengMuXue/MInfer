@@ -108,10 +108,22 @@ __device__ __forceinline__ float down_row_256(const quant::Binding &w, quant::Ac
 
 // Each block owns eight output columns. Waves 0..7 project one routed
 // slot each, while wave 8 projects the shared expert and merges in slot order.
+template<bool Verify = false>
 __global__ __launch_bounds__(576) void decode_down_combine(
     quant::Binding routed, quant::Binding shared, quant::Activations routed_hidden,
     quant::Activations shared_hidden, const unsigned *ids, const float *probability,
     const float *logits, unsigned width, float *output, float *peer, bool peer_bf16) {
+    if constexpr (Verify) {
+        const unsigned t = blockIdx.y;
+        ids += t * 8;
+        probability += t * 8;
+        logits += t;
+        output += t * width;
+        routed_hidden.values += t * 2048;
+        routed_hidden.scales += t * 64;
+        shared_hidden.values += t * 256;
+        shared_hidden.scales += t * 8;
+    }
     __shared__ float partial[8][8];
     const unsigned slot = threadIdx.x / 64, lane = threadIdx.x % 8;
     const unsigned sub = threadIdx.x / 8 % 8;

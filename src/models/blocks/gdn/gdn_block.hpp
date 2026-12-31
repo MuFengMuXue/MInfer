@@ -11,13 +11,14 @@ struct GdnWeights {
     gdn::Weights recurrence{};
 };
 
-// Only input projections are independent. Run the two recurrences in order
+// Only input projections are independent. Run recurrences in order
 // with a history snapshot between them.
-struct GdnPair {
+struct GdnVerify {
+    unsigned count{};
     float *qkvz{}, *ba{};
     Scratch tmp{};
     bool project(Linear batch, Scratch scratch, const GdnWeights &w,
-                 quant::Activations first, quant::Activations second);
+                 quant::Activations first, unsigned tokens);
     void finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
                 gdn::State state, gdn::Scan scan, float *output) const;
 };

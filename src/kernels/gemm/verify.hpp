@@ -4,7 +4,7 @@
 
 namespace minfer::quant {
 bool verify_q8_supported(const Binding &w);
-// Two independent K=2048 vectors, two consecutive output rows [2][w.rows].
-hipError_t verify_q8(const Binding &w, Activations a, Activations b, float *out,
+// Token-major K=2048 activations and output [tokens][w.rows], for 2..8 tokens.
+hipError_t verify_q8(const Binding &w, Activations a, unsigned tokens, float *out,
                      hipStream_t stream);
 } // namespace minfer::quant

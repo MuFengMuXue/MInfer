@@ -43,14 +43,24 @@ uint32_t Qwen4Mtp::propose(uint32_t token, unsigned row) {
     return run({&token, 1}, row, false, true);
 }
 
-void Qwen4Mtp::catch_up(uint32_t accepted) {
-    if (target.session().position() != draft.session().position() + 1)
-        throw std::invalid_argument("expected one accepted draft");
-    // The verifier's first residual belongs to the token preceding the accepted draft.
-    run({&accepted, 1}, 0, false, false);
+uint32_t Qwen4Mtp::extend(uint32_t token) {
+    if (draft.session().position() <= target.session().position())
+        throw std::invalid_argument("expected a pending proposal");
+    return run({&token, 1}, 0, false, true, true);
 }
 
-uint32_t Qwen4Mtp::run(std::span<const uint32_t> tokens, unsigned row, bool prefill, bool score) {
+void Qwen4Mtp::catch_up(std::span<const uint32_t> accepted) {
+    const unsigned pos = target.session().position();
+    if (accepted.size() >= pos)
+        throw std::invalid_argument("invalid accepted prefix");
+    // Recursive drafts used predicted hidden states. Replace them with target residuals.
+    draft.session().rewind_positional(pos - accepted.size());
+    if (!accepted.empty())
+        run(accepted, 0, false, false);
+}
+
+uint32_t Qwen4Mtp::run(std::span<const uint32_t> tokens, unsigned row, bool prefill,
+                       bool score, bool recursive) {
     using namespace model::q4;
     using core::check;
     constexpr unsigned channels = model::q4::residual;
@@ -66,7 +76,7 @@ uint32_t Qwen4Mtp::run(std::span<const uint32_t> tokens, unsigned row, bool pref
         const auto stream = c.stream;
         const auto &b = c.blocks.at(mtp);
         const auto eps = c.attention.rotation.epsilon;
-        const float *source = target.cards[r]->path.values() + row * channels;
+        const float *source = recursive ? c.path.values() : target.cards[r]->path.values() + row * channels;
         auto *e = tmp.take(n * hidden);
         auto *h = tmp.take(n * channels);
         auto *eh = tmp.take(2 * n * channels);

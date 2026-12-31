@@ -386,12 +386,12 @@ void check_verify_hc(Type type) {
 
 void check_verify_q8(unsigned rows) {
     constexpr unsigned k = 2048;
-    Sample s(Type::q8, rows, k, 2, RowPolicy::automatic);
+    Sample s(Type::q8, rows, k, 8, RowPolicy::automatic);
     // Non-binary scales expose changes to the single-token FMA order.
     for (size_t i = 0; i < s.scales.size(); ++i)
         s.scales[i] *= 0.0031f * (1 + i % 17);
     Buffer<char> data(s.packed.size());
-    Buffer<float> scales(s.scales.size()), output(2 * rows);
+    Buffer<float> scales(s.scales.size()), output(8 * rows);
     Buffer<int8_t> values(s.bytes.size());
     data.upload(s.packed);
     scales.upload(s.scales);
@@ -400,7 +400,7 @@ void check_verify_q8(unsigned rows) {
     const Activations a{values.ptr, scales.ptr}, b{values.ptr + k, scales.ptr + k / 32};
     auto run = [&](bool pair) {
         if (pair)
-            check(verify_q8(w, a, b, output.ptr, nullptr));
+            check(verify_q8(w, a, 2, output.ptr, nullptr));
         else {
             check(matmul(w, a, output.ptr, 1, nullptr));
             check(matmul(w, b, output.ptr + rows, 1, nullptr));
@@ -413,6 +413,17 @@ void check_verify_q8(unsigned rows) {
     const auto got = output.read(2 * rows);
     if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)))
         throw std::runtime_error("paired Q8 differs from single-row GEMV");
+    for (unsigned n = 3; n <= 8; ++n) {
+        for (unsigned i = 0; i < n; ++i)
+            check(matmul(w, {a.values + i * k, a.scales + i * (k / 32)},
+                         output.ptr + i * rows, 1, nullptr));
+        const auto expected = output.read(n * rows);
+        check(hipMemset(output.ptr, 0xff, n * rows * sizeof(float)));
+        check(verify_q8(w, a, n, output.ptr, nullptr));
+        const auto actual = output.read(n * rows);
+        if (std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)))
+            throw std::runtime_error("multi-row Q8 differs from single-row GEMV");
+    }
     if (rows == 124160) {
         const MatmulTarget head{&w, output.ptr};
         check(hipMemset(output.ptr, 0xff, rows * sizeof(float)));

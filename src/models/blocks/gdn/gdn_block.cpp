@@ -93,27 +93,28 @@ bool finish_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w
 }
 } // namespace
 
-bool GdnPair::project(Linear batch, Scratch scratch, const GdnWeights &w,
-                      quant::Activations first, quant::Activations second) {
-    if (!first.values || !second.values || !quant::verify_q8_supported(*w.qkv_gate) ||
+bool GdnVerify::project(Linear batch, Scratch scratch, const GdnWeights &w,
+                      quant::Activations first, unsigned tokens) {
+    if (!first.values || tokens < 2 || tokens > 8 || !quant::verify_q8_supported(*w.qkv_gate) ||
         !quant::verify_q8_supported(*w.beta_alpha))
         return false;
-    qkvz = scratch.take(2 * w.qkv_gate->layout.rows);
-    ba = scratch.take(2 * w.beta_alpha->layout.rows);
+    count = tokens;
+    qkvz = scratch.take(tokens * w.qkv_gate->layout.rows);
+    ba = scratch.take(tokens * w.beta_alpha->layout.rows);
     tmp = scratch;
-    core::check(quant::verify_q8(*w.qkv_gate, first, second, qkvz, batch.stream),
-                batch.rank, "paired GDN QKVZ");
-    core::check(quant::verify_q8(*w.beta_alpha, first, second, ba, batch.stream),
-                batch.rank, "paired GDN beta/alpha");
+    core::check(quant::verify_q8(*w.qkv_gate, first, tokens, qkvz, batch.stream),
+                batch.rank, "verification GDN QKVZ");
+    core::check(quant::verify_q8(*w.beta_alpha, first, tokens, ba, batch.stream),
+                batch.rank, "verification GDN beta/alpha");
     return true;
 }
 
-void GdnPair::finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
+void GdnVerify::finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
                      gdn::State state, gdn::Scan scan, float *output) const {
     const size_t width = size_t(shape.values) * shape.width;
     const auto qrows = w.qkv_gate->layout.rows, brows = w.beta_alpha->layout.rows;
-    if (row > 1 || batch.n != 1 || qrows != shape.channels() + width || brows != 2 * shape.values)
-        throw std::invalid_argument("invalid paired GDN dimensions");
+    if (row >= count || batch.n != 1 || qrows != shape.channels() + width || brows != 2 * shape.values)
+        throw std::invalid_argument("invalid verification GDN dimensions");
     auto work = tmp;
     auto *gated = work.take(width);
     auto x = workspace(work, 1, w.qkv_gate->layout.k, width, *w.output);

@@ -50,8 +50,8 @@ __global__ void exchange_row(unsigned rank, DecodeHeader *local, DecodeHeader *r
         partial[i] = rank ? src[i] + partial[i] : partial[i] + src[i];
 }
 
-// Keep each lane's local values live across the handshake. A second
-// vector covers wider rows without assigning a second block to the mailbox.
+// Keep each lane's local values live across the handshake. Multiple
+// vectors cover wider rows without assigning a second block to the mailbox.
 template <unsigned Vectors>
 __global__ __launch_bounds__(512) void exchange_row_vec(unsigned rank, DecodeHeader *local,
                                                         DecodeHeader *remote, unsigned *failure,
@@ -143,10 +143,16 @@ hipError_t decode_sum(unsigned rank, DecodePort port, float *partial, unsigned w
                       hipStream_t stream) {
     const void *local_payload = reinterpret_cast<const char *>(port.local) + sizeof(DecodeHeader);
     const void *remote_payload = reinterpret_cast<const char *>(port.remote) + sizeof(DecodeHeader);
-    const bool vector = vector_enabled() && width && width % 4 == 0 && width / 4 <= 1024 &&
+    const bool vector = vector_enabled() && width && width % 4 == 0 && width / 4 <= 4096 &&
                         aligned16(partial) && aligned16(local_payload) &&
                         aligned16(remote_payload);
-    if (vector && width > 2048)
+    if (vector && width > 8192)
+        exchange_row_vec<8><<<1, 512, 0, stream>>>(
+            rank, port.local, port.remote, port.mapped_failure, partial, width);
+    else if (vector && width > 4096)
+        exchange_row_vec<4><<<1, 512, 0, stream>>>(
+            rank, port.local, port.remote, port.mapped_failure, partial, width);
+    else if (vector && width > 2048)
         exchange_row_vec<2><<<1, 512, 0, stream>>>(
             rank, port.local, port.remote, port.mapped_failure, partial, width);
     else if (vector)

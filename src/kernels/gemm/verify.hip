@@ -3,28 +3,33 @@
 
 namespace minfer::quant {
 namespace {
-// One wave processes two weight rows. Both token dots use the same packed
-// weight and scale. Replay the single-token eight FMA chains in the first wave.
-__global__ __launch_bounds__(128) void verify_q8_kernel(Matrix w, Activations a,
-                                                         Activations b, float *out) {
+// Share each weight load across all tokens. Preserve the eight single-token
+// FMA chains and their reduction order for every output.
+template<unsigned Tokens>
+__global__ __launch_bounds__(128) void verify_q8_kernel(Matrix w, Activations a, float *out) {
     constexpr unsigned blocks = 64;
-    __shared__ float2 terms[2][4][blocks + 8];
+    __shared__ float2 terms[Tokens][4][blocks + 8];
     const unsigned tid = threadIdx.x, lane = tid % 64;
-    const auto x = reinterpret_cast<const Int8Block *>(a.values)[lane];
-    const auto y = reinterpret_cast<const Int8Block *>(b.values)[lane];
-    const float xs = a.scales[lane], ys = b.scales[lane];
+    Int8Block weights[2];
+    float scales[2];
 #pragma unroll
     for (unsigned i = 0; i < 2; ++i) {
-        const unsigned r = tid / 64 + i * 2;
-        const unsigned row = blockIdx.x * 4 + r;
-        const auto weight = w.load<Int8Block>(row, lane);
-        const float scale = fp16(w.scales[size_t(row) * blocks + lane]);
-        terms[0][r][lane] = make_float2(float(dot32(weight, x)), scale * xs);
-        terms[1][r][lane] = make_float2(float(dot32(weight, y)), scale * ys);
+        const unsigned row = blockIdx.x * 4 + tid / 64 + i * 2;
+        weights[i] = w.load<Int8Block>(row, lane);
+        scales[i] = fp16(w.scales[size_t(row) * blocks + lane]);
+    }
+#pragma unroll
+    for (unsigned t = 0; t < Tokens; ++t) {
+        const unsigned idx = t * blocks + lane;
+        const auto x = reinterpret_cast<const Int8Block *>(a.values)[idx];
+        const float xs = a.scales[idx];
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i)
+            terms[t][tid / 64 + i * 2][lane] = make_float2(float(dot32(weights[i], x)), scales[i] * xs);
     }
     __syncthreads();
-    if (tid < 64) {
-        const unsigned token = tid / 32, r = tid / 8 % 4, chain = tid % 8;
+    for (unsigned j = tid; j < Tokens * 32; j += 128) {
+        const unsigned token = j / 32, r = j / 8 % 4, chain = j % 8;
         float sum = 0;
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
@@ -43,15 +48,23 @@ bool verify_q8_supported(const Binding &w) {
            dense_supported(w, 1);
 }
 
-hipError_t verify_q8(const Binding &w, Activations a, Activations b, float *out,
+hipError_t verify_q8(const Binding &w, Activations a, unsigned tokens, float *out,
                      hipStream_t stream) {
-    if (!verify_q8_supported(w) || !a.values || !a.scales || !b.values || !b.scales || !out ||
-        reinterpret_cast<uintptr_t>(a.values) % alignof(Int8Block) ||
-        reinterpret_cast<uintptr_t>(b.values) % alignof(Int8Block))
+    if (!verify_q8_supported(w) || !a.values || !a.scales || !out ||
+        reinterpret_cast<uintptr_t>(a.values) % alignof(Int8Block))
         return hipErrorInvalidValue;
     Matrix m{w.payload, reinterpret_cast<const uint16_t *>(w.scales), unsigned(w.layout.rows),
              64, w.layout.payload_stride};
-    verify_q8_kernel<<<m.rows / 4, 128, 0, stream>>>(m, a, b, out);
+    switch (tokens) {
+    case 2: verify_q8_kernel<2><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 3: verify_q8_kernel<3><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 4: verify_q8_kernel<4><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 5: verify_q8_kernel<5><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 6: verify_q8_kernel<6><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 7: verify_q8_kernel<7><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 8: verify_q8_kernel<8><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    default: return hipErrorInvalidValue;
+    }
     return hipGetLastError();
 }
 } // namespace minfer::quant

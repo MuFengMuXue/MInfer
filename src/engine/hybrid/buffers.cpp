@@ -68,13 +68,13 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
         tokens * scratch_per_token + selection + rows * shard_width * sizeof(float) + split;
     const size_t candidate_offset = (workspace + 15) & ~size_t(15);
     const size_t candidate_bytes =
-        (sizeof(GreedyCandidate) * Card::max_parallel + 15) & ~size_t(15);
+        (sizeof(GreedyCandidate) * max_verify + 15) & ~size_t(15);
     const size_t partial_offset = candidate_offset + candidate_bytes;
     const size_t partial_bytes = (sizeof(GreedyCandidate) * vocab_candidate_partials + 15) & ~size_t(15);
     const size_t token_offset = (partial_offset + partial_bytes + 15) & ~size_t(15);
-    const size_t position_offset = (token_offset + 2 * sizeof(uint32_t) + 15) & ~size_t(15);
-    const size_t ple_offset = (position_offset + 2 * sizeof(unsigned) + 15) & ~size_t(15);
-    const size_t ple_bytes = (2 * size_t(ple_rows_max) * sizeof(uint32_t) + 15) & ~size_t(15);
+    const size_t position_offset = (token_offset + max_verify * sizeof(uint32_t) + 15) & ~size_t(15);
+    const size_t ple_offset = (position_offset + max_verify * sizeof(unsigned) + 15) & ~size_t(15);
+    const size_t ple_bytes = (max_verify * size_t(ple_rows_max) * sizeof(uint32_t) + 15) & ~size_t(15);
     allocated = ple_offset + ple_bytes;
     check(hipMalloc(&storage, allocated), rank, "allocate model scratch");
     scratch = {storage, workspace};
@@ -98,14 +98,14 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
     position_dev = reinterpret_cast<unsigned *>(storage + position_offset);
     ple_rows_capacity = ple_rows_max;
     ple_rows_dev = ple_rows_max ? reinterpret_cast<uint32_t *>(storage + ple_offset) : nullptr;
-    check(hipHostMalloc(&candidate_host, sizeof(GreedyCandidate) * Card::max_parallel,
+    check(hipHostMalloc(&candidate_host, sizeof(GreedyCandidate) * max_verify,
                         hipHostMallocPortable), rank, "allocate greedy candidate");
-    check(hipHostMalloc(&token_host, 2 * sizeof(uint32_t), hipHostMallocPortable), rank,
+    check(hipHostMalloc(&token_host, max_verify * sizeof(uint32_t), hipHostMallocPortable), rank,
           "allocate token parameter");
-    check(hipHostMalloc(&position_host, 2 * sizeof(unsigned), hipHostMallocPortable), rank,
+    check(hipHostMalloc(&position_host, max_verify * sizeof(unsigned), hipHostMallocPortable), rank,
           "allocate position parameter");
     if (ple_rows_max)
-        check(hipHostMalloc(&ple_rows_host, 2 * size_t(ple_rows_max) * sizeof(uint32_t),
+        check(hipHostMalloc(&ple_rows_host, max_verify * size_t(ple_rows_max) * sizeof(uint32_t),
                             hipHostMallocPortable),
               rank, "allocate PLE row parameter");
     // Select once per session, before Graph capture. A null buffer selects

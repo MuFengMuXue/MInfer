@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 
 using namespace minfer;
@@ -13,14 +14,12 @@ static double ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-// Force both outcomes from the same prefix, independently of draft accuracy.
-// Check the complete two-rank mutable history, not just the winning token.
+// Force all commit lengths and compare complete mutable histories on both ranks.
 static void check_commits(engine::HybridRunner &base, engine::HybridRunner &verify,
-                          std::span<const uint32_t> prompt) {
-    const auto input = base.append_greedy(prompt);
-    if (verify.append_greedy(prompt) != input)
+                          std::span<const uint32_t> prompt, unsigned width) {
+    std::vector<uint32_t> tokens{base.append_greedy(prompt)};
+    if (verify.append_greedy(prompt) != tokens.front())
         throw std::runtime_error("initial prediction mismatch");
-    const auto next = base.append_greedy({&input, 1});
     std::vector<char> expected(base.session().checkpoint_bytes()), actual(expected.size());
     auto compare = [&] {
         auto &a = base.session();
@@ -33,16 +32,31 @@ static void check_commits(engine::HybridRunner &base, engine::HybridRunner &veri
             throw std::runtime_error("verification history mismatch at position " +
                                      std::to_string(a.position()));
     };
-    const auto wrong = (next + 1) % model::q4::vocab;
-    if (verify.verify_pair({input, wrong})[0] != next)
-        throw std::runtime_error("forced rejection mismatch");
-    compare();
-    verify.session().restore();
-    const auto bonus = base.append_greedy({&next, 1});
-    if (verify.verify_pair({input, next}) != std::array{next, bonus})
-        throw std::runtime_error("forced acceptance mismatch");
-    compare();
-    std::cerr << "forced_reject_undo_accept=ok history_bytes=" << expected.size() << '\n';
+    for (unsigned keep = 1; keep <= width; ++keep) {
+        tokens.push_back(base.append_greedy({&tokens.back(), 1}));
+        auto attempt = tokens;
+        attempt.resize(width);
+        if (keep < width)
+            attempt[keep] = (tokens[keep] + 1) % model::q4::vocab;
+        auto picks = verify.verify_tokens(attempt);
+        if (!std::ranges::equal(picks, std::span(tokens).subspan(1)))
+            throw std::runtime_error("forced verification mismatch");
+        compare();
+        verify.session().restore();
+    }
+    double elapsed = 0;
+    constexpr unsigned repeats = 8;
+    for (unsigned i = 0; i < repeats; ++i) {
+        auto t = Clock::now();
+        auto picks = verify.verify_tokens(std::span(tokens).first(width));
+        elapsed += ms(t);
+        if (picks.size() != width || picks.back() != tokens.back())
+            throw std::runtime_error("oracle verification mismatch");
+        verify.session().restore();
+    }
+    std::cerr << "rows=" << width << " forced_prefixes=ok history_bytes=" << expected.size()
+              << " oracle_verify_ms=" << elapsed / repeats
+              << " oracle_tok_s=" << width * repeats * 1000 / elapsed << '\n';
 }
 
 // Compare complete speculative generations with an independent greedy session.
@@ -61,26 +75,35 @@ int main(int argc, char **argv) try {
     const auto eos = plan.meta.number("tokenizer.ggml.eos_token_id");
     auto stop = [&](uint32_t t) { return t == eos || t == plan.arch.additional_eos; };
     std::vector<std::vector<uint32_t>> prompts;
-    unsigned batch = 2;
+    std::vector<unsigned> widths;
+    const char *env = std::getenv("MINFER_MTP_ROWS");
+    const std::string_view rows = env ? env : "2";
+    for (unsigned i = 2; i <= engine::HybridRunner::max_verify; ++i)
+        if (rows == "all" || rows == std::to_string(i))
+            widths.push_back(i);
+    if (widths.empty())
+        throw std::invalid_argument("MINFER_MTP_ROWS must be 2..8 or all");
+    unsigned batch = widths.back();
     for (int i = 4; i < argc; ++i) {
-        auto &prompt = prompts.emplace_back(tokenizer.chat(std::array{Message{"user", argv[i], {}}}, "off"));
+        auto &prompt =
+            prompts.emplace_back(tokenizer.chat(std::array{Message{"user", argv[i], {}}}, "off"));
         if (prompt.empty() || prompt.size() > 1024)
             throw std::invalid_argument("expected 1..1024 prompt tokens including template");
         batch = std::max(batch, unsigned(prompt.size()));
     }
     PlanOptions options;
     options.batch = batch;
-    options.context = batch + steps + 1;
+    options.context = batch + steps + widths.back();
     model::ResidentWeights weights;
     model::load(plan, options, weights);
     auto make_runner = [&]() {
         return engine::HybridRunner(weights, model::q4::configure(plan.meta, options.context, batch),
                                     options.context, batch);
     };
-    {
+    for (unsigned width : widths) {
         auto base = make_runner();
         auto verify = make_runner();
-        check_commits(base, verify, prompts.front());
+        check_commits(base, verify, prompts.front(), width);
     }
     for (auto &prompt : prompts) {
         std::vector<uint32_t> reference;
@@ -96,61 +119,63 @@ int main(int argc, char **argv) try {
                 reference.push_back(next);
             }
         }
-        auto target = make_runner();
-        engine::Qwen4Mtp draft(target, weights, plan.meta);
-        auto input = target.append_greedy(prompt);
-        if (input != reference.front() || stop(input))
-            throw std::runtime_error("prompt prediction mismatch or empty generation");
-        const auto start = Clock::now();
-        draft.fill(prompt);
-        std::cerr << "prompt=" << prompt.size() << " draft_fill_ms=" << ms(start) << '\n';
-        unsigned row = prompt.size() - 1, count = 0, hit = 0, rounds = 0, timed = 0;
-        double draft_ms = 0, pair_ms = 0;
-        auto consume = [&](uint32_t token) {
-            if (++count >= reference.size() || token != reference[count])
-                throw std::runtime_error("greedy mismatch at prediction " + std::to_string(count));
-            input = token;
-        };
-        const auto begin = Clock::now();
-        while (count < steps && !stop(input)) {
-            if (count + 1 == steps) {
-                consume(target.append_greedy({&input, 1}));
-                break;
+        for (unsigned width : widths) {
+            auto target = make_runner();
+            engine::Qwen4Mtp draft(target, weights, plan.meta);
+            auto input = target.append_greedy(prompt);
+            if (input != reference.front() || stop(input))
+                throw std::runtime_error("prompt prediction mismatch or empty generation");
+            const auto start = Clock::now();
+            draft.fill(prompt);
+            std::cerr << "prompt=" << prompt.size() << " draft_fill_ms=" << ms(start) << '\n';
+            unsigned row = prompt.size() - 1, count = 0, hit = 0, proposed = 0, rounds = 0, timed = 0;
+            double draft_ms = 0, verify_ms = 0;
+            auto consume = [&](uint32_t token) {
+                if (++count >= reference.size() || token != reference[count])
+                    throw std::runtime_error("greedy mismatch at prediction " + std::to_string(count));
+                input = token;
+            };
+            const auto begin = Clock::now();
+            while (count < steps && !stop(input)) {
+                if (count + width > steps) {
+                    consume(target.append_greedy({&input, 1}));
+                    continue;
+                }
+                const auto t = Clock::now();
+                std::vector<uint32_t> tokens{input, draft.propose(input, row)};
+                while (tokens.size() < width && !stop(tokens.back()))
+                    tokens.push_back(draft.extend(tokens.back()));
+                proposed += tokens.size() - 1;
+                const unsigned limit = tokens.size() - unsigned(stop(tokens.back()));
+                tokens.resize(width);
+                const auto verify_start = Clock::now();
+                const auto picks = target.verify_tokens(tokens, limit);
+                const double v = ms(verify_start);
+                row = picks.size() - 1;
+                for (auto pick : picks)
+                    consume(pick);
+                if (!stop(input))
+                    draft.catch_up(std::span(tokens).subspan(1, row));
+                hit += row + unsigned(limit < width && row + 1 == limit && input == tokens[limit]);
+                if (rounds++ >= 4) {
+                    ++timed;
+                    draft_ms += ms(t) - v;
+                    verify_ms += v;
+                }
             }
-            auto t = Clock::now();
-            const auto proposal = draft.propose(input, row);
-            const double d = ms(t);
-            t = Clock::now();
-            const auto picks = target.verify_pair({input, proposal});
-            const double v = ms(t);
-            if (rounds++ >= 4) {
-                ++timed;
-                draft_ms += d;
-                pair_ms += v;
-            }
-            if (proposal == picks[0]) {
-                ++hit;
-                consume(proposal);
-                if (stop(input))
-                    break;
-                draft.catch_up(proposal);
-                consume(picks[1]);
-                row = 1;
-            } else {
-                consume(picks[0]);
-                row = 0;
-            }
+            const double elapsed = ms(begin);
+            if (count + 1 != reference.size())
+                throw std::runtime_error("generation length mismatch");
+            std::cerr << "rows=" << width << " accepted=" << hit << "/" << proposed
+                      << " rounds=" << rounds << " tok_s=" << count * 1000 / elapsed
+                      << " matched=" << count << " timed_rounds=" << timed
+                      << " cycle_ms_per_token=" << elapsed / count;
+            if (timed)
+                std::cerr << " draft_ms=" << draft_ms / timed << " verify_ms=" << verify_ms / timed;
+            if (count > 4)
+                std::cerr << " decode_ms=" << decode_ms / (count - 4);
+            std::cerr << '\n';
         }
-        const double elapsed = ms(begin);
-        if (count + 1 != reference.size())
-            throw std::runtime_error("generation length mismatch");
-        std::cerr << "accepted=" << hit << "/" << rounds << " matched=" << count
-                  << " timed_rounds=" << timed << " cycle_ms_per_token=" << elapsed / count;
-        if (timed)
-            std::cerr << " draft_ms=" << draft_ms / timed << " verify_ms=" << pair_ms / timed;
-        if (count > 4)
-            std::cerr << " decode_ms=" << decode_ms / (count - 4);
-        std::cerr << '\n';
     }
     return 0;
 } catch (const std::exception &e) {

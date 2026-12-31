@@ -429,7 +429,7 @@ void check_draft_eh(Type type) {
 }
 
 // Compare the short-context vectorized value loads with the one-row path.
-// Cross wave boundaries and the eight-position unroll with a partial tail.
+// Cross wave boundaries and the sixteen-position unroll with a partial tail.
 void check_short_flash() {
     constexpr unsigned capacity = 511, dim = 256, heads = 8, width = heads * dim;
     const attention::Options options{{64, 1000000.f, 1e-6f}};
@@ -451,11 +451,17 @@ void check_short_flash() {
     const attention::Cache cache{capacity, capacity, {heads, 1, dim},
         {data.ptr, scales.ptr}, {data.ptr + capacity * dim, scales.ptr + capacity * dim / 32}};
     Buffer<float> output(8 * width);
-    auto append = [&](unsigned pos, unsigned n, float *dst) {
+    Buffer<unsigned> positions(capacity);
+    std::vector<unsigned> ids(capacity);
+    for (unsigned i = 0; i < capacity; ++i)
+        ids[i] = i;
+    positions.upload(ids);
+    auto append = [&](unsigned pos, unsigned n, float *dst, bool dynamic = false) {
         attention::Input input{q.ptr + 2 * pos * width, kv.ptr + pos * dim,
                                kv.ptr + (capacity + pos) * dim, norm.ptr, norm.ptr};
-        check(attention::append(options, cache, {}, pos, n, attention::QueryLayout::sigmoid_gate,
-                                input, {queries.ptr, qs.ptr}, dst, nullptr));
+        check(attention::append(options, cache, {}, dynamic ? 0 : pos, n,
+                                attention::QueryLayout::sigmoid_gate, input, {queries.ptr, qs.ptr},
+                                dst, nullptr, {}, dynamic ? positions.ptr + pos : nullptr));
     };
     for (unsigned pos = 0; pos < capacity;) {
         const unsigned n = std::min(8u, capacity - pos);
@@ -467,6 +473,12 @@ void check_short_flash() {
         const auto actual = output.read(n * width);
         if (std::memcmp(expected.data(), actual.data(), n * width * sizeof(float)))
             throw std::runtime_error("short Flash differs at position " + std::to_string(pos));
+        check(hipMemset(output.ptr, 0xff, n * width * sizeof(float)));
+        for (unsigned t = 0; t < n; ++t)
+            append(pos + t, 1, output.ptr + t * width, true);
+        const auto decoded = output.read(n * width);
+        if (std::memcmp(expected.data(), decoded.data(), n * width * sizeof(float)))
+            throw std::runtime_error("device-position Flash differs at position " + std::to_string(pos));
         pos += n;
     }
 }

@@ -51,16 +51,20 @@ __global__ void exchange_row(unsigned rank, DecodeHeader *local, DecodeHeader *r
 }
 
 // Keep each lane's local values live across the handshake. Multiple
-// vectors cover wider rows without assigning a second block to the mailbox.
-template <unsigned Vectors>
+// vectors cover wider rows. Verification assigns each 2048-value stripe
+// its own pair of flags so no grid-wide synchronization is required.
+template <unsigned Vectors, bool Striped = false>
 __global__ __launch_bounds__(512) void exchange_row_vec(unsigned rank, DecodeHeader *local,
                                                         DecodeHeader *remote, unsigned *failure,
                                                         float *partial, unsigned width) {
     __shared__ unsigned seq, stop;
     const unsigned tid = threadIdx.x;
+    static_assert(!Striped || Vectors == 1);
+    const unsigned stripe = Striped ? blockIdx.x : 0;
+    auto &sequence = stripe ? local->extra_sequence[stripe - 1] : local->sequence;
     if (tid == 0) {
-        seq = local->sequence + 1;
-        stop = local->stopped;
+        seq = sequence + 1;
+        stop = __hip_atomic_load(&local->stopped, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
     __syncthreads();
     if (stop)
@@ -74,7 +78,7 @@ __global__ __launch_bounds__(512) void exchange_row_vec(unsigned rank, DecodeHea
     float4 value[Vectors]{};
 #pragma unroll
     for (unsigned j = 0; j < Vectors; ++j) {
-        const unsigned i = tid + j * 512;
+        const unsigned i = tid + (stripe + j) * 512;
         if (i < count) {
             value[j] = own[i];
             dst[i] = value[j];
@@ -83,19 +87,21 @@ __global__ __launch_bounds__(512) void exchange_row_vec(unsigned rank, DecodeHea
     __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __hip_atomic_store(&remote->ready[slot], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        auto *tx = stripe ? remote->extra_ready[stripe - 1] : remote->ready;
+        auto *rx = stripe ? local->extra_ready[stripe - 1] : local->ready;
+        __hip_atomic_store(&tx[slot], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         const auto start = clock64();
-        while (__hip_atomic_load(&local->ready[slot], __ATOMIC_ACQUIRE,
+        while (__hip_atomic_load(&rx[slot], __ATOMIC_ACQUIRE,
                                  __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
             if (clock64() - start > 2000000000LL) {
-                local->stopped = 1;
-                *failure = 1;
+                __hip_atomic_store(&local->stopped, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(failure, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 stop = 1;
                 break;
             }
             __builtin_amdgcn_s_sleep(1);
         }
-        local->sequence = seq;
+        sequence = seq;
     }
     __syncthreads();
     if (stop)
@@ -105,7 +111,7 @@ __global__ __launch_bounds__(512) void exchange_row_vec(unsigned rank, DecodeHea
         reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(local + 1) + offset);
 #pragma unroll
     for (unsigned j = 0; j < Vectors; ++j) {
-        const unsigned i = tid + j * 512;
+        const unsigned i = tid + (stripe + j) * 512;
         if (i >= count)
             continue;
         const float4 peer = src[i];
@@ -146,7 +152,10 @@ hipError_t decode_sum(unsigned rank, DecodePort port, float *partial, unsigned w
     const bool vector = vector_enabled() && width && width % 4 == 0 && width / 4 <= 4096 &&
                         aligned16(partial) && aligned16(local_payload) &&
                         aligned16(remote_payload);
-    if (vector && width > 8192)
+    if (vector && width > 2048 && width % 2048 == 0)
+        exchange_row_vec<1, true><<<width / 2048, 512, 0, stream>>>(
+            rank, port.local, port.remote, port.mapped_failure, partial, width);
+    else if (vector && width > 8192)
         exchange_row_vec<8><<<1, 512, 0, stream>>>(
             rank, port.local, port.remote, port.mapped_failure, partial, width);
     else if (vector && width > 4096)

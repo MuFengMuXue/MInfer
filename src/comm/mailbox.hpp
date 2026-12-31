@@ -11,7 +11,12 @@ struct alignas(128) DecodeHeader {
     unsigned ready[2];
     unsigned sequence;
     unsigned stopped;
+    // Each additional verification row has an independent handshake.
+    // The error latch is shared so a timeout stops all subsequent rows.
+    unsigned extra_ready[7][2];
+    unsigned extra_sequence[7];
 };
+static_assert(sizeof(DecodeHeader) == 128);
 
 struct DecodePort {
     DecodeHeader *storage{};

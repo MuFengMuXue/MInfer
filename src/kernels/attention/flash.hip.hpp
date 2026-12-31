@@ -68,16 +68,26 @@ __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigne
         if constexpr (Packed) {
             // Four adjacent channels share a value scale. Issue the loads for
             // several positions together, retaining the causal accumulation order.
-            for (unsigned base = 0; base < limit; base += 8) {
+            constexpr unsigned batch = 16;
+            for (unsigned base = 0; base < limit; base += batch) {
+                char4 values[batch];
+                float scales[batch];
 #pragma unroll
-                for (unsigned k = 0; k < 8; ++k) {
-                    const unsigned j = base + k;
-                    const float w = __shfl(weight, j, 64);
-                    if (j >= limit || w == 0)
-                        continue;
+                for (unsigned k = 0; k < batch; ++k) {
+                    // Clamp the last tile to a committed position. Padded lanes
+                    // have zero softmax weight and never contribute to the sum.
+                    const unsigned j = min(base + k, limit - 1);
                     const size_t v = (start + j) * s.kv_heads + kv;
-                    const auto data = reinterpret_cast<const char4 *>(cache.value.data)[v * 64 + lane];
-                    const float scale = quant::fp16(cache.value.scales[v * 8 + lane / 8]);
+                    values[k] = reinterpret_cast<const char4 *>(cache.value.data)[v * 64 + lane];
+                    scales[k] = quant::fp16(cache.value.scales[v * 8 + lane / 8]);
+                }
+#pragma unroll
+                for (unsigned k = 0; k < batch; ++k) {
+                    const float w = __shfl(weight, base + k, 64);
+                    if (w == 0)
+                        continue;
+                    const auto data = values[k];
+                    const float scale = scales[k];
                     accum[0] += w * (scale * data.x);
                     accum[1] += w * (scale * data.y);
                     accum[2] += w * (scale * data.z);

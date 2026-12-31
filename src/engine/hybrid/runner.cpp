@@ -337,6 +337,41 @@ uint32_t HybridRunner::append_greedy(std::span<const uint32_t> tokens, unsigned 
 }
 
 
+std::array<uint32_t, 2> HybridRunner::verify_pair(std::array<uint32_t, 2> tokens) {
+    if (parallel_ != 1 || batch < 2 || hash.heads.empty())
+        throw std::invalid_argument("pair verification requires single-sequence Qwen4 and batch >= 2");
+    core::DeviceGuard guard;
+    pair.check_decode();
+    pair.reset_slots();
+    auto &sess = session();
+    const unsigned pos = sess.position();
+    const auto ids = hash.rows(sess.recent(), tokens);
+    const auto mid = ids.begin() + hash.heads.size();
+    const std::array ple_rows{std::vector<uint32_t>(ids.begin(), mid),
+                              std::vector<uint32_t>(mid, ids.end())};
+    std::array<uint32_t, 2> picks;
+    sess.append(tokens);
+    try {
+        // Both rows use the same history. Within each layer row 0 must run first.
+        run_rows(std::array{0u, 0u}, std::array{pos, pos + 1}, tokens, ple_rows, true);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto a = cards[0]->candidate_host[i];
+            const auto b = cards[1]->candidate_host[i];
+            if (a.nonfinite || b.nonfinite)
+                throw std::runtime_error("nonfinite verification logits");
+            picks[i] = greedy_choice(a, b);
+        }
+        sess.commit_prepared();
+    } catch (...) {
+        pair.reset_slots();
+        sess.restore();
+        throw;
+    }
+    pair.reset_slots();
+    guard.restore();
+    return picks;
+}
+
 std::vector<uint32_t> HybridRunner::decode_batch(std::span<const DecodeRow> rows) {
     const unsigned B = unsigned(rows.size());
     if (B < 2 || B > parallel_ || B > rows_ || B > 4)
@@ -379,95 +414,8 @@ std::vector<uint32_t> HybridRunner::decode_batch(std::span<const DecodeRow> rows
         }
         throw;
     }
-    std::array<const float *, 2> pending_block{};
-    const auto steps = plan.steps();
     try {
-        for (int r : {0, 1}) {
-            check(hipSetDevice(r), r, "select batch embedding device");
-            auto &card = *cards[r];
-            card.path.embed(card.scratch, card.token_table,
-                            std::span<const uint32_t>(inputs.data(), B));
-            card.scale_embedding(B, embedding_scale);
-        }
-        for (size_t si = 0; si < steps.size(); ++si) {
-            const auto &step = steps[si];
-            const auto &spec = step.spec;
-            for (bool ffn : {false, true}) {
-                if (ffn && spec.parallel_ffn) {
-                    parallel_ffn(si, B, false, false);
-                    continue;
-                }
-                if (!ffn && spec.ple) {
-                    for (unsigned i = 0; i < B; ++i) {
-                        for (int r : {0, 1}) {
-                            check(hipSetDevice(r), r, "select batch PLE device");
-                            auto &card = *cards[r];
-                            const auto state = sessions_[slots[i]]->layer(r, step.state_id);
-                            card.apply_ple_row(card.bound.at(si), state.ple, positions[i],
-                                               ple_rows[i], i);
-                        }
-                    }
-                }
-                for (int r : {0, 1}) {
-                    check(hipSetDevice(r), r, "select batch residual device");
-                    auto &card = *cards[r];
-                    const auto &bound = card.bound.at(si);
-                    card.path.prepare_rows(card.scratch,
-                                           ffn ? bound.ffn_mixer : bound.attn_mixer, B,
-                                           pending_block[r], true);
-                }
-                const std::array<float *, 2> out_ptr = {pair.partial(0), pair.partial(1)};
-                for (int r : {0, 1}) {
-                    check(hipSetDevice(r), r, "select batch block device");
-                    auto &card = *cards[r];
-                    const auto &bound = card.bound.at(si);
-                    for (unsigned i = 0; i < B; ++i) {
-                        const auto state = sessions_[slots[i]]->layer(r, step.state_id);
-                        const float *input =
-                            card.path.input() + size_t(i) * shape.hidden;
-                        const auto ready = card.path.ready_row(i);
-                        const auto ready_layout = card.path.ready_layout_row(i);
-                        float *out = out_ptr[r] + size_t(i) * shape.hidden;
-                        bool published = false;
-                        if (ffn)
-                            published = card.feed_forward_row(bound, input, ready, ready_layout,
-                                                              out);
-                        else if (spec.attention == model::Attention::gdn)
-                            published = card.recurrent_row(bound, state.gdn, input, ready, out);
-                        else
-                            published = card.attend_row(bound, state, positions[i], input, ready,
-                                                        out);
-                        if (published)
-                            throw std::runtime_error("unexpected peer publication in batch decode");
-                    }
-                }
-                pair.reduce(B * shape.hidden, false, {}, true, false, true);
-                const bool defer_now = spec.residual == model::Residual::gated &&
-                                       defer_decode_branch(spec, ffn, si, steps);
-                if (defer_now) {
-                    pending_block = {out_ptr[0], out_ptr[1]};
-                } else {
-                    pending_block = {};
-                    for (int r : {0, 1}) {
-                        check(hipSetDevice(r), r, "select batch update device");
-                        cards[r]->update_branch(cards[r]->bound[si], out_ptr[r], B, nullptr);
-                    }
-                }
-            }
-        }
-        for (int r : {0, 1}) {
-            check(hipSetDevice(r), r, "select batch output device");
-            auto &card = *cards[r];
-            card.output(0, B, plan.final_logit_cap());
-            for (unsigned i = 0; i < B; ++i)
-                check(vocab_candidate(card.scores + size_t(i) * shard_width, shard_width,
-                                      unsigned(r) * shard_width, card.candidate + i,
-                                      card.candidate_partials, card.stream),
-                      r, "batch greedy candidate");
-            card.read_greedy_rows(B);
-        }
-        drain_batch(streams_, {cards[0]->aux.stream, cards[1]->aux.stream});
-        pair.check_decode();
+        run_rows(slots, positions, inputs, ple_rows, false);
         for (unsigned i = 0; i < B; ++i)
             sessions_[slots[i]]->commit_prepared();
         pair.reset_slots();
@@ -484,6 +432,105 @@ std::vector<uint32_t> HybridRunner::decode_batch(std::span<const DecodeRow> rows
             tokens[i] = greedy_choice(a, b);
     }
     return tokens;
+}
+
+void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const unsigned> positions,
+                            std::span<const uint32_t> inputs,
+                            std::span<const std::vector<uint32_t>> ple_rows, bool causal) {
+    const unsigned B = inputs.size();
+    std::array<const float *, 2> pending_block{};
+    const auto steps = plan.steps();
+    for (int r : {0, 1}) {
+        check(hipSetDevice(r), r, "select batch embedding device");
+        auto &card = *cards[r];
+        card.path.embed(card.scratch, card.token_table,
+                        std::span<const uint32_t>(inputs.data(), B));
+        card.scale_embedding(B, embedding_scale);
+    }
+    for (size_t si = 0; si < steps.size(); ++si) {
+        const auto &step = steps[si];
+        const auto &spec = step.spec;
+        for (bool ffn : {false, true}) {
+            if (ffn && spec.parallel_ffn) {
+                parallel_ffn(si, B, false, false);
+                continue;
+            }
+            if (!ffn && spec.ple) {
+                for (unsigned i = 0; i < B; ++i) {
+                    for (int r : {0, 1}) {
+                        check(hipSetDevice(r), r, "select batch PLE device");
+                        auto &card = *cards[r];
+                        const auto state = sessions_[slots[i]]->layer(r, step.state_id);
+                        card.apply_ple_row(card.bound.at(si), state.ple, positions[i],
+                                           ple_rows[i], i);
+                    }
+                }
+            }
+            for (int r : {0, 1}) {
+                check(hipSetDevice(r), r, "select batch residual device");
+                auto &card = *cards[r];
+                const auto &bound = card.bound.at(si);
+                card.path.prepare_rows(card.scratch,
+                                       ffn ? bound.ffn_mixer : bound.attn_mixer, B,
+                                       pending_block[r], true);
+            }
+            const std::array<float *, 2> out_ptr = {pair.partial(0), pair.partial(1)};
+            for (int r : {0, 1}) {
+                check(hipSetDevice(r), r, "select batch block device");
+                auto &card = *cards[r];
+                const auto &bound = card.bound.at(si);
+                for (unsigned i = 0; i < B; ++i) {
+                    const auto state = sessions_[slots[i]]->layer(r, step.state_id);
+                    const float *input =
+                        card.path.input() + size_t(i) * shape.hidden;
+                    const auto ready = card.path.ready_row(i);
+                    const auto ready_layout = card.path.ready_layout_row(i);
+                    float *out = out_ptr[r] + size_t(i) * shape.hidden;
+                    bool published = false;
+                    if (ffn)
+                        published = card.feed_forward_row(bound, input, ready, ready_layout,
+                                                          out);
+                    else if (spec.attention == model::Attention::gdn)
+                        published = card.recurrent_row(bound, state.gdn, input, ready, out);
+                    else
+                        published = card.attend_row(bound, state, positions[i], input, ready,
+                                                    out);
+                    if (published)
+                        throw std::runtime_error("unexpected peer publication in batch decode");
+                }
+            }
+            pair.reduce(B * shape.hidden, false, {}, true, false, true);
+            const bool defer_now = spec.residual == model::Residual::gated &&
+                                   defer_decode_branch(spec, ffn, si, steps);
+            if (defer_now) {
+                pending_block = {out_ptr[0], out_ptr[1]};
+            } else {
+                pending_block = {};
+                for (int r : {0, 1}) {
+                    check(hipSetDevice(r), r, "select batch update device");
+                    cards[r]->update_branch(cards[r]->bound[si], out_ptr[r], B, nullptr);
+                }
+            }
+        }
+    }
+    for (int r : {0, 1}) {
+        check(hipSetDevice(r), r, "select batch output device");
+        auto &card = *cards[r];
+        if (causal) {
+            for (unsigned i = 0; i < B; ++i) {
+                card.output(i, 1, plan.final_logit_cap());
+                check(vocab_candidate(card.scores, shard_width, unsigned(r) * shard_width,
+                                      card.candidate + i, card.candidate_partials, card.stream),
+                      r, "verification candidate");
+            }
+            card.read_greedy_rows(B);
+        } else {
+            card.output(0, B, plan.final_logit_cap());
+            card.greedy_rows(B);
+        }
+    }
+    drain_batch(streams_, {cards[0]->aux.stream, cards[1]->aux.stream});
+    pair.check_decode();
 }
 
 uint32_t HybridRunner::reselect_row(unsigned row, std::span<const uint32_t> allowed) {
@@ -579,8 +626,9 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
         rows = hash.rows(sess.recent(), tokens);
     pair.check_decode();
     pair.reset_slots();
-    const bool greedy_output = !result && output == Output::greedy;
-    const bool graph_eligible = greedy_output && sharded_greedy && decode_graph && n == 1 && pos != 0;
+    const bool draft = output == Output::draft || output == Output::draft_fill;
+    const bool greedy_output = !result && (output == Output::greedy || output == Output::draft);
+    const bool graph_eligible = !draft && greedy_output && sharded_greedy && decode_graph && n == 1 && pos != 0;
     sess.append(tokens);
     try {
         bool graph_ran = false;
@@ -691,7 +739,7 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
             }
         }
         if (!graph_ran) {
-            for (int r : {0, 1}) {
+            for (int r = 0; !draft && r < 2; ++r) {
                 check(hipSetDevice(r), r, "select embedding device");
                 auto &card = *cards[r];
                 card.path.embed(card.scratch, card.token_table, tokens);
@@ -809,7 +857,9 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
             }
             if (result) {
                 score_rows(targets, *result, verify);
-            } else if (output == Output::greedy) {
+            } else if (output == Output::draft_fill) {
+                // Populate draft KV and index without evaluating the vocabulary.
+            } else if (greedy_output) {
                 for (int r : {0, 1}) {
                     check(hipSetDevice(r), r, "select output device");
                     cards[r]->output(n - 1, 1, plan.final_logit_cap());

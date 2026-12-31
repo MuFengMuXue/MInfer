@@ -41,7 +41,8 @@ SessionLayout q4::session_layout(unsigned capacity, const ExecutionPlan &plan, u
         return offset;
     };
     for (const auto &step : plan.steps()) {
-        if (step.weight_id >= layers || step.spec != layer(step.weight_id))
+        if (step.weight_id > mtp || (step.weight_id == mtp && plan.steps().size() != 1) ||
+            step.spec != layer(step.weight_id))
             throw std::invalid_argument("execution plan does not match Qwen4 weights");
         auto &slot = layout.layers[step.state_id];
         const auto flags = step.spec.read_write();
@@ -72,6 +73,22 @@ HybridConfig q4::configure(const Metadata &meta, unsigned capacity, unsigned bat
     const auto &plan = execution_plan();
     return {shape, plan, session_layout(capacity, plan, batch), local_attention(meta),
             320u << 10, "ffn_norm", indexer(meta), ple_hash(meta), experts, top_k, 2};
+}
+
+HybridConfig q4::configure_mtp(const Metadata &meta, unsigned capacity, unsigned batch) {
+    // Block 40 shares the resident weights but owns a separate QSA timeline.
+    static constexpr auto draft_shape = [] {
+        auto s = shape;
+        s.layers = layers + 1;
+        return s;
+    }();
+    static const ExecutionPlan plan = [] {
+        std::array<LayerSpec, layers + 1> weights{};
+        weights[mtp] = layer(mtp);
+        return ExecutionPlan(weights, std::array{LayerUse{mtp, 0}});
+    }();
+    return {draft_shape, plan, session_layout(capacity, plan, batch), local_attention(meta),
+            320u << 10, "ffn_norm", indexer(meta), {}, experts, top_k};
 }
 
 qsa::Index q4::indexer(const Metadata &meta) {

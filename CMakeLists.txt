@@ -57,6 +57,7 @@ add_library(minfer STATIC
     src/engine/hybrid/graph.cpp
     src/engine/hybrid/layers.cpp
     src/engine/hybrid/runner.cpp
+    src/engine/hybrid/qwen4_mtp.hip
 
     src/models/gemma4/model.cpp
     src/models/qwen35/model.cpp
@@ -127,6 +128,9 @@ target_compile_definitions(minfer_cli PRIVATE
 )
 target_link_libraries(minfer_cli PRIVATE Threads::Threads)
 set_source_files_properties(third_party/cpp-httplib/httplib.cpp PROPERTIES COMPILE_OPTIONS "-w")
+minfer_executable(MInfer-mtp-probe EXCLUDE_FROM_ALL tests/integration/qwen4_mtp.cpp)
+target_include_directories(MInfer-mtp-probe PRIVATE src)
+target_link_libraries(MInfer-mtp-probe PRIVATE hip::host)
 minfer_executable(MInfer-gdn-probe tests/kernels/gdn_probe.hip)
 target_include_directories(MInfer-gdn-probe PRIVATE src)
 minfer_executable(MInfer-norm-probe tests/kernels/norm_probe.hip)
@@ -183,6 +187,7 @@ if(BUILD_TESTING)
 
     minfer_executable(test-model tests/reference/model.cpp)
     target_include_directories(test-model PRIVATE src)
+    target_link_libraries(test-model PRIVATE hip::host)
     add_test(NAME model-tp2 COMMAND test-model)
 
     set(MINFER_QUARTZ_DIR "" CACHE PATH "Optional gfx906-quartz checkout for TP2 parity tests")

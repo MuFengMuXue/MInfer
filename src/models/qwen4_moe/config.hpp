@@ -30,6 +30,7 @@ inline constexpr HybridShape shape{hidden, vocab, layers, streams, q_heads, kv_h
                                    rotary_width, key_heads, value_heads, 4,
                                    attention::QueryLayout::sigmoid_gate, gdn::OutputGate::sigmoid};
 static_assert(shape.valid());
+HybridConfig configure_mtp(const Metadata &meta, unsigned capacity, unsigned batch);
 HybridConfig configure(const Metadata &meta, unsigned capacity, unsigned batch);
 static_assert(ple_width * ple_heads == hidden);
 const ExecutionPlan &execution_plan();

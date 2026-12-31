@@ -207,6 +207,7 @@ struct HybridRunner::Card {
     void output(unsigned start, unsigned count, float cap);
     void partition(std::span<const uint32_t> targets, LogPartition *host);
     void read(float *host, unsigned count);
+    void greedy_rows(unsigned count);
     void greedy_launch();
     void read_greedy();
     void read_greedy_rows(unsigned count);

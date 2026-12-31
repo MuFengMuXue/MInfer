@@ -272,6 +272,14 @@ void HybridRunner::Card::read(float *host, unsigned count) {
         rank, "read vocabulary shard");
 }
 
+void HybridRunner::Card::greedy_rows(unsigned count) {
+    for (unsigned i = 0; i < count; ++i)
+        check(vocab_candidate(scores + size_t(i) * shard_width, shard_width,
+                              unsigned(rank) * shard_width, candidate + i, candidate_partials, stream),
+              rank, "row greedy candidate");
+    read_greedy_rows(count);
+}
+
 void HybridRunner::Card::greedy_launch() {
     check(
         vocab_candidate(scores, shard_width, rank * shard_width, candidate, candidate_partials, stream),

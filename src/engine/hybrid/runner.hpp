@@ -17,6 +17,7 @@ namespace minfer::engine {
 // The caller keeps resident weights and plan alive across runs. A run owns its session,
 // exchange slots and per-rank scratch. Each append returns the final row of logits.
 class HybridRunner {
+    friend class Qwen4Mtp;
     struct Card;
     const model::HybridShape &shape;
     const model::ExecutionPlan &plan;
@@ -40,7 +41,10 @@ class HybridRunner {
     bool decode_graph;
     unsigned capacity_;
     std::vector<float> logits;
-    enum class Output { logits, greedy };
+    enum class Output { logits, greedy, draft, draft_fill };
+    void run_rows(std::span<const unsigned> slots, std::span<const unsigned> positions,
+                  std::span<const uint32_t> inputs,
+                  std::span<const std::vector<uint32_t>> ple_rows, bool causal);
     void parallel_ffn(size_t si, unsigned n, bool decode_step, bool allow_overlap);
     void score_rows(std::span<const uint32_t> targets, Perplexity &result, bool verify);
     void evaluate(std::span<const uint32_t> tokens, Perplexity *result,
@@ -71,6 +75,8 @@ public:
     // available through append(). The selection matches the CPU path exactly.
     uint32_t append_greedy(std::span<const uint32_t> tokens, unsigned batch_offset = 0,
                            unsigned slot = 0);
+    // Same sequence, two causal positions. Commits both rows as one append.
+    std::array<uint32_t, 2> verify_pair(std::array<uint32_t, 2> tokens);
     // Multi-sequence Decode: one trunk traversal, one FP32 TP2 reduction per
     // branch, per-row history updates and B independent vocabulary candidates.
     std::vector<uint32_t> decode_batch(std::span<const DecodeRow> rows);

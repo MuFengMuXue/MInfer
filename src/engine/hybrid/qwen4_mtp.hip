@@ -1,0 +1,95 @@
+#include "engine/hybrid/qwen4_mtp.hpp"
+#include "engine/hybrid/card.hpp"
+#include "kernels/embedding/embedding.hpp"
+#include "models/qwen4_moe/config.hpp"
+#include <hip/hip_runtime.h>
+
+namespace minfer::engine {
+namespace {
+using namespace model::q4;
+
+// One block per HC stream. The projection is shared by all four streams.
+__global__ void concatenate(const float *e, const float *h, float *eh) {
+    const unsigned row = blockIdx.x;
+    for (unsigned i = threadIdx.x; i < hidden; i += blockDim.x) {
+        eh[row * 2 * hidden + i] = e[row / streams * hidden + i];
+        eh[row * 2 * hidden + hidden + i] = h[row * hidden + i];
+    }
+}
+} // namespace
+
+Qwen4Mtp::Qwen4Mtp(HybridRunner &target, const model::ResidentWeights &weights,
+                   const model::Metadata &meta)
+    : target(target), draft(weights, model::q4::configure_mtp(meta, target.capacity_, target.batch),
+                            target.capacity_, target.batch) {
+    if (&target.plan != &model::q4::execution_plan() || target.parallel() != 1)
+        throw std::invalid_argument("MTP requires one Qwen4 sequence");
+    for (auto &card : draft.cards) {
+        const auto &b = card->blocks.at(model::q4::mtp);
+        card->final_mixer = {b.fp("nextn.hc_head_norm"), b("nextn.hc_head_down"),
+                             b("nextn.hc_head_up")};
+    }
+}
+
+void Qwen4Mtp::fill(std::span<const uint32_t> prompt) {
+    if (draft.session().position() || target.session().position() != prompt.size())
+        throw std::invalid_argument("MTP fill requires a single fresh prompt batch");
+    run(prompt, 0, true, false);
+}
+
+uint32_t Qwen4Mtp::propose(uint32_t token, unsigned row) {
+    if (!target.session().position() || target.session().position() != draft.session().position())
+        throw std::invalid_argument("MTP timelines out of sync");
+    return run({&token, 1}, row, false, true);
+}
+
+void Qwen4Mtp::catch_up(uint32_t accepted) {
+    if (target.session().position() != draft.session().position() + 1)
+        throw std::invalid_argument("expected one accepted draft");
+    // The verifier's first residual belongs to the token preceding the accepted draft.
+    run({&accepted, 1}, 0, false, false);
+}
+
+uint32_t Qwen4Mtp::run(std::span<const uint32_t> tokens, unsigned row, bool prefill, bool score) {
+    using namespace model::q4;
+    using core::check;
+    constexpr unsigned channels = model::q4::residual;
+    if (tokens.empty() || tokens.size() > draft.batch || tokens.size() > 4096 / streams ||
+        row >= target.batch || tokens.size() > draft.capacity_ - draft.session().position())
+        throw std::invalid_argument("invalid MTP input");
+    const unsigned n = tokens.size();
+    core::DeviceGuard guard;
+    for (int r : {0, 1}) {
+        check(hipSetDevice(r), r, "select draft device");
+        auto &c = *draft.cards[r];
+        auto tmp = c.scratch;
+        const auto stream = c.stream;
+        const auto &b = c.blocks.at(mtp);
+        const auto eps = c.attention.rotation.epsilon;
+        const float *source = target.cards[r]->path.values() + row * channels;
+        auto *e = tmp.take(n * hidden);
+        auto *h = tmp.take(n * channels);
+        auto *eh = tmp.take(2 * n * channels);
+        check(quant::embedding(c.token_table, tokens, tmp.take<uint32_t>(n), c.path.input_buffer(),
+                               stream), r, "draft embedding");
+        check(rms_norm({hidden, 1, eps}, n, c.path.input(), b.fp("nextn.enorm"), e, stream),
+              r, "draft embedding norm");
+        // Prompt position zero has no predecessor. Subsequent pairs are (H[p-1], x[p]).
+        if (prefill)
+            check(hipMemsetAsync(h, 0, channels * sizeof(float), stream), r, "draft initial hidden");
+        if (n > unsigned(prefill))
+            check(rms_norm({channels, 1, eps}, n - unsigned(prefill), source, b.fp("nextn.hnorm"),
+                           h + unsigned(prefill) * channels, stream), r, "draft hidden norm");
+        concatenate<<<n * streams, 256, 0, stream>>>(e, h, eh);
+        check(hipGetLastError(), r, "draft concatenate");
+        Linear{r, stream, n * streams}.apply(b("nextn.eh_proj"), eh, c.path.values(),
+                                              tmp.activations(2 * n * channels));
+    }
+    uint32_t pick = 0;
+    draft.evaluate(tokens, nullptr, {}, false,
+                   score ? HybridRunner::Output::draft : HybridRunner::Output::draft_fill,
+                   score ? &pick : nullptr);
+    guard.restore();
+    return pick;
+}
+} // namespace minfer::engine

@@ -1,4 +1,5 @@
 #include "weights/loader.hpp"
+#include "plan/hybrid.hpp"
 #include "models/qwen4_moe/config.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include <iostream>
@@ -21,6 +22,22 @@ void fails(auto action, std::string_view reason) {
         throw;
     }
     throw std::logic_error("expected failure " + std::string(reason));
+}
+
+void mtp_layout() {
+    Metadata meta;
+    meta.reals["qwen4exp.rope.freq_base"] = 1e7;
+    meta.reals["qwen4exp.attention.layer_norm_rms_epsilon"] = 1e-6;
+    const auto draft = q4::configure_mtp(meta, 2052, 2);
+    const auto steps = draft.plan.steps();
+    require(q4::execution_plan().steps().size() == q4::layers, "trunk excludes MTP");
+    require(steps.size() == 1 && steps[0].weight_id == q4::mtp && steps[0].state_id == 0 &&
+            steps[0].spec.attention == Attention::qsa && steps[0].spec.ffn == FeedForward::moe,
+            "draft block mapping");
+    require(draft.storage.layers.size() == 1 && draft.storage.layers[0].kv_rows == 2052 &&
+            draft.storage.index_bytes && !draft.storage.history_bytes && draft.hash.heads.empty(),
+            "draft owns QSA without GDN or PLE");
+    require(!q4::configure_mtp(meta, 2051, 2).storage.index_bytes, "draft QSA unfiltered tail");
 }
 
 void placement() {
@@ -121,6 +138,7 @@ void tokenizer(const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        mtp_layout();
         placement();
         packing();
         if (argc > 1)

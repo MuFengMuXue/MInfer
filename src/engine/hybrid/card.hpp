@@ -145,9 +145,10 @@ struct HybridRunner::Card {
         bool ready{};
         double build_ms{};
         unsigned nodes{};
+        size_t captured_history{};
     };
     static constexpr unsigned max_parallel = 4;
-    std::array<std::array<GraphSlot, size_t(qsa::Selection::count)>, max_parallel> graphs{};
+    std::array<std::array<GraphSlot, size_t(qsa::Selection::count)>, max_parallel + 1> graphs{}; // Last slot is for two-row verification.
     bool graph_broken{};
     moe::FusedDecodeBuffers fused{};
     void *fused_storage{};
@@ -168,7 +169,7 @@ struct HybridRunner::Card {
                    std::span<const uint32_t> rows);
     void apply_ple_row(const BoundStep &step, ple::History history, unsigned pos,
                        std::span<const uint32_t> rows, unsigned row);
-    void apply_ple_device(const BoundStep &step, ple::History history, const unsigned *position);
+    void apply_ple_device(const BoundStep &step, ple::History history, const unsigned *position, unsigned row = 0);
 
     // PLE updates the residual consumed by the attention mixer. Keep this
     // dependency identical for ordinary submission and graph capture.
@@ -200,7 +201,8 @@ struct HybridRunner::Card {
     bool recurrent_row(const BoundStep &step, gdn::State state, const float *input,
                        quant::Activations ready, float *out);
     bool attend_row(const BoundStep &step, LayerState state, unsigned pos, const float *input,
-                    quant::Activations ready, float *out);
+                    quant::Activations ready, float *out, const unsigned *device_pos = nullptr,
+                    qsa::Selection selection = qsa::Selection::inactive);
     bool feed_forward_row(const BoundStep &step, const float *input, quant::Activations ready,
                           ActivationLayout ready_layout, float *out);
 

@@ -85,6 +85,7 @@ add_library(minfer STATIC
     src/kernels/gemm/projection.hip
     src/kernels/embedding/embedding.hip
     src/kernels/gemm/matmul.hip
+    src/kernels/gemm/verify.hip
     src/kernels/gemm/prefill.hip
     src/kernels/quant/repack.cpp
     src/kernels/sampling/sampling.hip

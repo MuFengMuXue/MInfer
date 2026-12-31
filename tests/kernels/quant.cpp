@@ -1,5 +1,6 @@
 #include "runtime/device.hpp"
 #include "kernels/gemm/matmul.hpp"
+#include "kernels/gemm/verify.hpp"
 #include "kernels/gemm/tile.hip.hpp"
 #include <algorithm>
 #include <array>
@@ -326,6 +327,56 @@ void bench(int device, Type type, unsigned rows, unsigned k, unsigned tokens) {
         std::cout << '\n';
     }
 }
+
+void check_verify_q8(unsigned rows) {
+    constexpr unsigned k = 2048;
+    Sample s(Type::q8, rows, k, 2, RowPolicy::automatic);
+    // Non-binary scales expose changes to the single-token FMA order.
+    for (size_t i = 0; i < s.scales.size(); ++i)
+        s.scales[i] *= 0.0031f * (1 + i % 17);
+    Buffer<char> data(s.packed.size());
+    Buffer<float> scales(s.scales.size()), output(2 * rows);
+    Buffer<int8_t> values(s.bytes.size());
+    data.upload(s.packed);
+    scales.upload(s.scales);
+    values.upload(s.bytes);
+    const Binding w{s.l, data.ptr, data.ptr + s.l.scale_offset};
+    const Activations a{values.ptr, scales.ptr}, b{values.ptr + k, scales.ptr + k / 32};
+    auto run = [&](bool pair) {
+        if (pair)
+            check(verify_q8(w, a, b, output.ptr, nullptr));
+        else {
+            check(matmul(w, a, output.ptr, 1, nullptr));
+            check(matmul(w, b, output.ptr + rows, 1, nullptr));
+        }
+    };
+    run(false);
+    const auto ref = output.read(2 * rows);
+    check(hipMemset(output.ptr, 0xff, 2 * rows * sizeof(float)));
+    run(true);
+    const auto got = output.read(2 * rows);
+    if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)))
+        throw std::runtime_error("paired Q8 differs from single-row GEMV");
+    std::array<std::array<double, rounds>, 2> us{};
+    for (unsigned r = 0; r < rounds; ++r) {
+        for (unsigned j : {0u, 1u}) {
+            const unsigned mode = j ^ (r & 1);
+            for (unsigned i = 0; i < 5; ++i)
+                run(mode);
+            check(hipStreamSynchronize(nullptr));
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned i = 0; i < launches; ++i)
+                run(mode);
+            check(hipStreamSynchronize(nullptr));
+            us[mode][r] = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start).count() / launches;
+        }
+    }
+    for (auto &samples : us)
+        std::ranges::sort(samples);
+    std::cout << "Q8 rows=" << rows << " serial_us=" << us[0][rounds / 2]
+              << " paired_us=" << us[1][rounds / 2] << '\n';
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -337,8 +388,13 @@ int main(int argc, char **argv) {
         check_tile<Type::q8, 4>();
         if (argc == 1)
             return 0;
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-q8") {
+            for (unsigned rows : {32u, 6144u, 124160u})
+                check_verify_q8(rows);
+            return 0;
+        }
         if (argc != 2 || std::string_view(argv[1]) != "--mi50")
-            throw std::invalid_argument("expected --mi50");
+            throw std::invalid_argument("expected --mi50 or --verify-q8");
         core::inspect_devices(0);
         for (int id : {0, 1}) {
             check(hipSetDevice(id));

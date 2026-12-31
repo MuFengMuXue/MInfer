@@ -11,6 +11,17 @@ struct GdnWeights {
     gdn::Weights recurrence{};
 };
 
+// Only input projections are independent. Run the two recurrences in order
+// with a history snapshot between them.
+struct GdnPair {
+    float *qkvz{}, *ba{};
+    Scratch tmp{};
+    bool project(Linear batch, Scratch scratch, const GdnWeights &w,
+                 quant::Activations first, quant::Activations second);
+    void finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
+                gdn::State state, gdn::Scan scan, float *output) const;
+};
+
 bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &weights,
              gdn::State state, gdn::Scan scan, const float *input, quant::Activations ready,
              float *output, float *peer = nullptr, bool bf16 = false);

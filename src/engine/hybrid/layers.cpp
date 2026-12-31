@@ -98,12 +98,12 @@ void HybridRunner::Card::apply_ple_row(const BoundStep &step, ple::History histo
 }
 
 void HybridRunner::Card::apply_ple_device(const BoundStep &step, ple::History history,
-                                   const unsigned *position) {
+                                   const unsigned *position, unsigned row) {
     const auto groups = path.shape();
     const unsigned rows = heads_for(step);
     const auto work = ple::workspace(scratch, groups, 1, rows);
-    check(ple::apply_device(groups, step.ple, history, work, ple_rows_dev, rows, position, path.values(),
-                            stream),
+    check(ple::apply_device(groups, step.ple, history, work, ple_rows_dev + row * rows, rows,
+                            position, path.values() + row * groups.channels(), stream),
           rank, "PLE");
 }
 
@@ -128,7 +128,8 @@ bool HybridRunner::Card::recurrent_row(const BoundStep &step, gdn::State state,
 }
 
 bool HybridRunner::Card::attend_row(const BoundStep &step, LayerState state, unsigned pos,
-                                    const float *input, quant::Activations ready, float *out) {
+                                    const float *input, quant::Activations ready, float *out,
+                                    const unsigned *device_pos, qsa::Selection selection) {
     const Linear batch{rank, stream, 1};
     auto options = step.options(attention);
     if (step.spec.attention == model::Attention::gqa) {
@@ -143,7 +144,7 @@ bool HybridRunner::Card::attend_row(const BoundStep &step, LayerState state, uns
     options.dense_flash = false;
     return run_qsa(batch, scratch, options, shape.query_layout, step.gqa, state.kv,
                    {index, state.index, step.index}, pos, input, ready, out, nullptr, false,
-                   nullptr, qsa::Selection::inactive);
+                   device_pos, selection);
 }
 
 bool HybridRunner::Card::feed_forward_row(const BoundStep &step, const float *input,

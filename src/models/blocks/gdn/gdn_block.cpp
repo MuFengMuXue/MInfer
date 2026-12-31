@@ -1,5 +1,6 @@
 #include "models/blocks/gdn/gdn_block.hpp"
 #include "runtime/device.hpp"
+#include "kernels/gemm/verify.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <span>
@@ -91,6 +92,34 @@ bool finish_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w
     return batch.apply(*w.output, gated, output, x, peer, bf16);
 }
 } // namespace
+
+bool GdnPair::project(Linear batch, Scratch scratch, const GdnWeights &w,
+                      quant::Activations first, quant::Activations second) {
+    if (!first.values || !second.values || !quant::verify_q8_supported(*w.qkv_gate) ||
+        !quant::verify_q8_supported(*w.beta_alpha))
+        return false;
+    qkvz = scratch.take(2 * w.qkv_gate->layout.rows);
+    ba = scratch.take(2 * w.beta_alpha->layout.rows);
+    tmp = scratch;
+    core::check(quant::verify_q8(*w.qkv_gate, first, second, qkvz, batch.stream),
+                batch.rank, "paired GDN QKVZ");
+    core::check(quant::verify_q8(*w.beta_alpha, first, second, ba, batch.stream),
+                batch.rank, "paired GDN beta/alpha");
+    return true;
+}
+
+void GdnPair::finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
+                     gdn::State state, gdn::Scan scan, float *output) const {
+    const size_t width = size_t(shape.values) * shape.width;
+    const auto qrows = w.qkv_gate->layout.rows, brows = w.beta_alpha->layout.rows;
+    if (row > 1 || batch.n != 1 || qrows != shape.channels() + width || brows != 2 * shape.values)
+        throw std::invalid_argument("invalid paired GDN dimensions");
+    auto work = tmp;
+    auto *gated = work.take(width);
+    auto x = workspace(work, 1, w.qkv_gate->layout.k, width, *w.output);
+    finish_gdn(batch, work, shape, w, state, scan, qkvz + row * qrows, ba + row * brows,
+               gated, x, output, nullptr, false);
+}
 
 bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
              gdn::State state, gdn::Scan scan, const float *input, quant::Activations ready,

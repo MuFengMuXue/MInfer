@@ -72,9 +72,9 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
     const size_t partial_offset = candidate_offset + candidate_bytes;
     const size_t partial_bytes = (sizeof(GreedyCandidate) * vocab_candidate_partials + 15) & ~size_t(15);
     const size_t token_offset = (partial_offset + partial_bytes + 15) & ~size_t(15);
-    const size_t position_offset = (token_offset + sizeof(uint32_t) + 15) & ~size_t(15);
-    const size_t ple_offset = (position_offset + sizeof(unsigned) + 15) & ~size_t(15);
-    const size_t ple_bytes = (size_t(ple_rows_max) * sizeof(uint32_t) + 15) & ~size_t(15);
+    const size_t position_offset = (token_offset + 2 * sizeof(uint32_t) + 15) & ~size_t(15);
+    const size_t ple_offset = (position_offset + 2 * sizeof(unsigned) + 15) & ~size_t(15);
+    const size_t ple_bytes = (2 * size_t(ple_rows_max) * sizeof(uint32_t) + 15) & ~size_t(15);
     allocated = ple_offset + ple_bytes;
     check(hipMalloc(&storage, allocated), rank, "allocate model scratch");
     scratch = {storage, workspace};
@@ -100,12 +100,12 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
     ple_rows_dev = ple_rows_max ? reinterpret_cast<uint32_t *>(storage + ple_offset) : nullptr;
     check(hipHostMalloc(&candidate_host, sizeof(GreedyCandidate) * Card::max_parallel,
                         hipHostMallocPortable), rank, "allocate greedy candidate");
-    check(hipHostMalloc(&token_host, sizeof(uint32_t), hipHostMallocPortable), rank,
+    check(hipHostMalloc(&token_host, 2 * sizeof(uint32_t), hipHostMallocPortable), rank,
           "allocate token parameter");
-    check(hipHostMalloc(&position_host, sizeof(unsigned), hipHostMallocPortable), rank,
+    check(hipHostMalloc(&position_host, 2 * sizeof(unsigned), hipHostMallocPortable), rank,
           "allocate position parameter");
     if (ple_rows_max)
-        check(hipHostMalloc(&ple_rows_host, size_t(ple_rows_max) * sizeof(uint32_t),
+        check(hipHostMalloc(&ple_rows_host, 2 * size_t(ple_rows_max) * sizeof(uint32_t),
                             hipHostMallocPortable),
               rank, "allocate PLE row parameter");
     // Select once per session, before Graph capture. A null buffer selects

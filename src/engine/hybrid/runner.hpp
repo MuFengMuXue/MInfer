@@ -32,6 +32,7 @@ class HybridRunner {
     Streams streams_;
     std::vector<std::unique_ptr<Session>> sessions_;
     core::Pair pair;
+    std::unique_ptr<core::Pair> verify_exchange;
     std::array<std::unique_ptr<Card>, 2> cards;
     bool peer_bf16;
     enum class DensePeer { off, fp32, bf16 };
@@ -44,7 +45,10 @@ class HybridRunner {
     enum class Output { logits, greedy, draft, draft_fill };
     void run_rows(std::span<const unsigned> slots, std::span<const unsigned> positions,
                   std::span<const uint32_t> inputs,
-                  std::span<const std::vector<uint32_t>> ple_rows, bool causal);
+                  std::span<const std::vector<uint32_t>> ple_rows, bool causal,
+                  int capture_rank = -1, qsa::Selection selection = qsa::Selection::inactive);
+    bool replay_verify(std::span<const unsigned> positions, std::span<const uint32_t> inputs,
+                       std::span<const std::vector<uint32_t>> ple_rows);
     void parallel_ffn(size_t si, unsigned n, bool decode_step, bool allow_overlap);
     void score_rows(std::span<const uint32_t> targets, Perplexity &result, bool verify);
     void evaluate(std::span<const uint32_t> tokens, Perplexity *result,

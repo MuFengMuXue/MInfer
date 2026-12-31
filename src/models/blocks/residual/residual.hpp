@@ -34,6 +34,9 @@ bool up_mixed_supported(Groups shape, const quant::Binding &up, unsigned tokens)
 // quantization of the mixed vector). Exact order preserved.
 bool decode_up_mixed_supported(Groups shape, const quant::Binding &up);
 
+hipError_t mix_verify(Groups s, Weights w, float *state, Workspace tmp, float *mixed,
+                      float *injection, const float *previous, hipStream_t stream, bool fuse_norm);
+
 // A down projection with no extra rows is the final output mixer.
 // Otherwise the last group-count rows produce the injection logits.
 hipError_t mix(Groups s, unsigned tokens, Weights weights, float *residual, Workspace tmp,

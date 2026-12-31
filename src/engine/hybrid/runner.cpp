@@ -463,6 +463,7 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
     if (mailbox && !capturing && decode_graph && enabled("MINFER_MTP_GRAPH", true) &&
         replay_verify(positions, inputs, ple_rows))
         return;
+    const bool paired_hc = causal && enabled("MINFER_MTP_HC", true);
     const bool paired = causal && B == 2 && enabled("MINFER_MTP_GEMV", true);
     std::array<const float *, 2> pending_block{};
     const auto steps = plan.steps();
@@ -504,7 +505,7 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                 const auto &bound = card.bound.at(si);
                 card.path.prepare_rows(card.scratch,
                                        ffn ? bound.ffn_mixer : bound.attn_mixer, B,
-                                       pending_block[r], true);
+                                       pending_block[r], true, paired_hc);
             }
             const std::array<float *, 2> out_ptr = {exchange.partial(0), exchange.partial(1)};
             for (int r = first; r < end; ++r) {
@@ -934,8 +935,21 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
             } else if (greedy_output) {
                 for (int r : {0, 1}) {
                     check(hipSetDevice(r), r, "select output device");
-                    cards[r]->output(n - 1, 1, plan.final_logit_cap());
-                    cards[r]->greedy_candidate();
+                    auto &card = *cards[r];
+                    if (draft && enabled("MINFER_MTP_Q8_HEAD", true) &&
+                        !plan.final_logit_cap() && quant::verify_q8_supported(card.output_weight)) {
+                        const auto *input = card.path.finish(card.scratch, card.final_mixer, n - 1, 1);
+                        auto tmp = card.scratch;
+                        const auto x = tmp.activations(shape.hidden);
+                        check(quant::quantize(input, x, 1, shape.hidden, card.stream),
+                              r, "draft head quantization");
+                        // Use the four-row Q8 GEMV over the full vocabulary shard.
+                        const quant::MatmulTarget head{&card.output_weight, card.scores};
+                        check(quant::matmul_shared(x, &head, 1, card.stream), r, "draft head");
+                    } else {
+                        card.output(n - 1, 1, plan.final_logit_cap());
+                    }
+                    card.greedy_candidate();
                 }
             } else {
                 for (int r : {0, 1}) {

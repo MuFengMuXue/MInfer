@@ -1,4 +1,6 @@
 #include "runtime/device.hpp"
+#include "models/blocks/common/scratch.hpp"
+#include "models/blocks/residual/residual.hpp"
 #include "kernels/gemm/matmul.hpp"
 #include "kernels/gemm/verify.hpp"
 #include "kernels/gemm/tile.hip.hpp"
@@ -328,6 +330,60 @@ void bench(int device, Type type, unsigned rows, unsigned k, unsigned tokens) {
     }
 }
 
+// Compare intermediate FP32 values too: small differences in the HC collapse
+// can survive even when both quantized next inputs happen to be identical.
+void check_verify_hc(Type type) {
+    Sample down(type, 260, 8192, 2, RowPolicy::automatic);
+    Sample up(type, 8192, 256, 2, RowPolicy::automatic);
+    // Divide the sample's FP16 scales by 32 to keep the sigmoid away from saturation.
+    for (auto *sample : {&down, &up})
+        for (size_t i = sample->l.scale_offset + 1; i < sample->packed.size(); i += 2)
+            sample->packed[i] = char(uint8_t(sample->packed[i]) - 40);
+    Buffer<char> d(down.packed.size()), u(up.packed.size()), scratch(1 << 20);
+    d.upload(down.packed);
+    u.upload(up.packed);
+    std::vector<float> x(16384);
+    unsigned seed = 1337;
+    for (auto &v : x) {
+        seed = seed * 1664525u + 1013904223u;
+        v = (int(seed >> 16) - 32768) * 0.000011f;
+    }
+    Buffer<float> state(x.size()), norm(x.size());
+    state.upload(x);
+    norm.upload(x);
+    const residual::Weights w{norm.ptr, {down.l, d.ptr, d.ptr + down.l.scale_offset},
+                              {up.l, u.ptr, u.ptr + up.l.scale_offset}};
+    engine::Scratch tmp{scratch.ptr, 1 << 20};
+    const Groups g{2048, 4, 1e-6f};
+    auto run = [&](unsigned n, float *r) {
+        auto *mixed = tmp.take(n * 2048);
+        auto *inj = tmp.take(n * 4);
+        residual::Workspace work{tmp.activations(n * 8192), tmp.take(n * 8192), tmp.take(n * 260),
+                                 tmp.take(n * 256), tmp.take(n * 8192)};
+        work.decode_up = true;
+        work.next_input = tmp.activations(n * 2048);
+        if (n == 1)
+            check(residual::mix(g, n, w, r, work, mixed, inj, nullptr));
+        else
+            check(residual::mix_verify(g, w, r, work, mixed, inj, nullptr, nullptr, false));
+        return std::array<const void *, 6>{work.normalized, work.projected, mixed, inj,
+                                            work.next_input.scales, work.next_input.values};
+    };
+    const auto a = run(1, state.ptr);
+    const auto b = run(1, state.ptr + 8192);
+    const auto pair = run(2, state.ptr);
+    constexpr size_t bytes[] = {8192 * 4, 260 * 4, 2048 * 4, 4 * 4, 64 * 4, 2048};
+    for (unsigned i = 0; i < pair.size(); ++i) {
+        const auto n = bytes[i];
+        std::vector<char> expected(n * 2), actual(n * 2);
+        check(hipMemcpy(expected.data(), a[i], n, hipMemcpyDeviceToHost));
+        check(hipMemcpy(expected.data() + n, b[i], n, hipMemcpyDeviceToHost));
+        check(hipMemcpy(actual.data(), pair[i], n * 2, hipMemcpyDeviceToHost));
+        if (actual != expected)
+            throw std::runtime_error("paired HC mismatch at plane " + std::to_string(i));
+    }
+}
+
 void check_verify_q8(unsigned rows) {
     constexpr unsigned k = 2048;
     Sample s(Type::q8, rows, k, 2, RowPolicy::automatic);
@@ -357,6 +413,14 @@ void check_verify_q8(unsigned rows) {
     const auto got = output.read(2 * rows);
     if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)))
         throw std::runtime_error("paired Q8 differs from single-row GEMV");
+    if (rows == 124160) {
+        const MatmulTarget head{&w, output.ptr};
+        check(hipMemset(output.ptr, 0xff, rows * sizeof(float)));
+        check(matmul_shared(a, &head, 1, nullptr));
+        const auto draft = output.read(rows);
+        if (std::memcmp(draft.data(), ref.data(), rows * sizeof(float)))
+            throw std::runtime_error("draft Q8 head differs from single-row GEMV");
+    }
     std::array<std::array<double, rounds>, 2> us{};
     for (unsigned r = 0; r < rounds; ++r) {
         for (unsigned j : {0u, 1u}) {
@@ -388,13 +452,18 @@ int main(int argc, char **argv) {
         check_tile<Type::q8, 4>();
         if (argc == 1)
             return 0;
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-hc") {
+            for (auto type : {Type::q8, Type::iq4})
+                check_verify_hc(type);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-q8") {
             for (unsigned rows : {32u, 6144u, 124160u})
                 check_verify_q8(rows);
             return 0;
         }
         if (argc != 2 || std::string_view(argv[1]) != "--mi50")
-            throw std::invalid_argument("expected --mi50 or --verify-q8");
+            throw std::invalid_argument("expected --mi50, --verify-q8 or --verify-hc");
         core::inspect_devices(0);
         for (int id : {0, 1}) {
             check(hipSetDevice(id));

@@ -1,5 +1,5 @@
 #include "models/blocks/residual/residual.hpp"
-#include "kernels/residual/residual.hip.hpp"
+#include "kernels/residual/verify.hip.hpp"
 #include <cstdlib>
 #include <string_view>
 
@@ -32,6 +32,45 @@ bool up_mixed_supported(Groups s, const quant::Binding &up, unsigned tokens) {
            quant::repacked_supported(up, tokens) && up.payload && up.scales &&
            reinterpret_cast<uintptr_t>(up.payload) % 16 == 0 &&
            reinterpret_cast<uintptr_t>(up.scales) % 2 == 0;
+}
+
+hipError_t mix_verify(Groups s, Weights w, float *state, Workspace tmp, float *mixed,
+                      float *injection, const float *previous, hipStream_t stream, bool fuse_norm) {
+    using quant::Type;
+    if (!decode_up_mixed_supported(s, w.up) || w.down.layout.k != 8192 ||
+        w.down.layout.rows != 260 || !quant::dense_supported(w.down, 1))
+        return hipErrorNotSupported;
+    for (unsigned t = 0; t < 2; ++t) {
+        const quant::Activations x{tmp.x.values + t * 8192, tmp.x.scales + t * 256};
+        auto *r = state + t * 8192;
+        auto *norm = tmp.normalized + t * 8192;
+        const auto status = previous
+            ? inject_rms_norm_grouped(s, 1, injection + t * 4, previous + t * 2048,
+                                      r, w.norm, norm, x, stream)
+            : rms_norm_quantize(s, 1, r, w.norm, norm, x, stream, fuse_norm);
+        if (status != hipSuccess)
+            return status;
+    }
+    auto down = [&]<Type T>() {
+        verify_down<T><<<260, 256, 0, stream>>>(w.down.payload, w.down.layout.payload_stride,
+            reinterpret_cast<const uint16_t *>(w.down.scales), tmp.x, tmp.projected);
+    };
+    if (w.down.layout.type == Type::q8)
+        down.template operator()<Type::q8>();
+    else
+        down.template operator()<Type::iq4>();
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    auto up = [&]<Type T>() {
+        verify_up<T><<<64, 1024, 0, stream>>>(s, w.up.payload, w.up.layout.payload_stride,
+            reinterpret_cast<const uint16_t *>(w.up.scales), tmp.projected, tmp.normalized,
+            mixed, tmp.next_input, injection);
+    };
+    if (w.up.layout.type == Type::q8)
+        up.template operator()<Type::q8>();
+    else
+        up.template operator()<Type::iq4>();
+    return hipGetLastError();
 }
 
 hipError_t mix(Groups s, unsigned tokens, Weights w, float *residual, Workspace tmp, float *mixed,

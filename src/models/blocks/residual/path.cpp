@@ -117,7 +117,7 @@ void ResidualPath::prepare(Scratch tmp, residual::Weights weights, unsigned n, c
 }
 
 void ResidualPath::prepare_rows(Scratch tmp, residual::Weights weights, unsigned n,
-                                const float *previous, bool quantize_next) {
+                                const float *previous, bool quantize_next, bool verify) {
     if (!n || n > 4 || n > capacity || !weights.norm)
         throw std::invalid_argument("invalid batch residual normalization");
     batch_ready_.fill({});
@@ -133,6 +133,22 @@ void ResidualPath::prepare_rows(Scratch tmp, residual::Weights weights, unsigned
     const size_t full = groups.channels();
     const bool decode_up = decode_buf.values && decode_buf.scales &&
         residual::decode_up_mixed_supported(groups, weights.up);
+    if (verify && n == 2 && decode_up && quantize_next && weights.down.layout.k == 8192 &&
+        weights.down.layout.rows == 260 && quant::dense_supported(weights.down, 1)) {
+        auto work = tmp;
+        residual::Workspace pair{work.activations(2 * full), work.take(2 * full),
+                                 work.take(2 * weights.down.layout.rows), nullptr, nullptr};
+        pair.next_input = decode_buf;
+        const auto status = residual::mix_verify(groups, weights, state, pair, input_, injection,
+                                                 previous, stream, fuse_norm);
+        check(status, rank, "paired HC mixer");
+        for (unsigned i = 0; i < 2; ++i) {
+            batch_ready_[i] = {decode_buf.values + i * groups.width,
+                               decode_buf.scales + i * (groups.width / 32)};
+            batch_ready_layout_[i] = ActivationLayout::token_major;
+        }
+        return;
+    }
     for (unsigned row = 0; row < n; ++row) {
         float *rows = state + size_t(row) * groups.channels();
         float *mixed = input_ + size_t(row) * groups.width;

@@ -274,10 +274,10 @@ void HybridRunner::Card::read(float *host, unsigned count) {
 }
 
 void HybridRunner::Card::greedy_rows(unsigned count) {
-    for (unsigned i = 0; i < count; ++i)
-        check(vocab_candidate(scores + size_t(i) * shard_width, shard_width,
-                              unsigned(rank) * shard_width, candidate + i, candidate_partials, stream),
-              rank, "row greedy candidate");
+    auto tmp = scratch;
+    auto *partials = tmp.take<GreedyCandidate>(count * vocab_candidate_partials);
+    check(vocab_candidate(scores, shard_width, unsigned(rank) * shard_width, candidate,
+                          partials, stream, nullptr, count), rank, "batch greedy candidates");
     read_greedy_rows(count);
 }
 

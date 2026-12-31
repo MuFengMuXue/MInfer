@@ -181,6 +181,23 @@ void ResidualPath::update(const float *block, unsigned n, const uint16_t *peer) 
     check(status, rank, "residual update");
 }
 
+bool ResidualPath::finish_verify(Scratch tmp, residual::Weights weights, unsigned n,
+                                 quant::Activations output) {
+    if (kind_ != Residual::gated || n < 2 || n > batch_ready_.size() || n > capacity ||
+        !weights.norm || weights.down.layout.rows != 256)
+        return false;
+    const auto full = n * groups.channels();
+    residual::Workspace work{tmp.activations(full), tmp.take(full), tmp.take(n * 256),
+                             nullptr, nullptr};
+    work.next_input = output;
+    const auto status = residual::mix_verify(groups, n, weights, state, work, input_, nullptr,
+                                              nullptr, stream, fuse_norm);
+    if (status == hipErrorNotSupported)
+        return false;
+    check(status, rank, "verification output mixer");
+    return true;
+}
+
 const float *ResidualPath::finish(Scratch tmp, residual::Weights weights, unsigned start, unsigned n) {
     normalize(tmp, weights, start, n, true, nullptr, nullptr, false);
     return input_;

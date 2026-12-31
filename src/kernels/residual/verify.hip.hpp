@@ -35,7 +35,7 @@ __global__ __launch_bounds__(256) void verify_down(
         for (int offset = 4; offset; offset /= 2)
             sum += __shfl_down(sum, offset, 8);
         if (!lane)
-            out[t * 260 + row] = sum;
+            out[t * gridDim.x + row] = sum;
     }
 }
 
@@ -56,11 +56,11 @@ __global__ __launch_bounds__(1024) void verify_up(
     const float ws = quant::fp16(scales[row * 8 + lane]);
     for (unsigned j = tid; j < Tokens * 256; j += 1024) {
         const unsigned t = j / 256, i = j % 256;
-        const float v = projected[t * 260 + i] / s.count;
+        const float v = projected[t * (injection ? 260 : 256) + i] / s.count;
         up_quantize_value<T == quant::Type::iq4>(v * sigmoid(v),
             {reinterpret_cast<int8_t *>(low[t]), xs[t]}, i);
     }
-    if (!blockIdx.x && tid < Tokens * 4) {
+    if (injection && !blockIdx.x && tid < Tokens * 4) {
         const unsigned j = tid;
         injection[j] = projected[j / 4 * 260 + 256 + j % 4] / s.count;
     }

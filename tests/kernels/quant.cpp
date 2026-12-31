@@ -5,6 +5,7 @@
 #include "models/blocks/residual/residual.hpp"
 #include "kernels/gemm/matmul.hpp"
 #include "kernels/gemm/verify.hpp"
+#include "kernels/sampling/sampling.hpp"
 #include "kernels/gemm/tile.hip.hpp"
 #include <algorithm>
 #include <array>
@@ -335,8 +336,9 @@ void bench(int device, Type type, unsigned rows, unsigned k, unsigned tokens) {
 
 // Compare intermediate FP32 values too: small differences in the HC collapse
 // can survive even when both quantized next inputs happen to be identical.
-void check_verify_hc(Type type, unsigned tokens, bool inject) {
-    Sample down(type, 260, 8192, 2, RowPolicy::automatic);
+void check_verify_hc(Type type, unsigned tokens, bool inject, bool final = false) {
+    const size_t rows = final ? 256 : 260;
+    Sample down(type, rows, 8192, 2, RowPolicy::automatic);
     Sample up(type, 8192, 256, 2, RowPolicy::automatic);
     // Divide the sample's FP16 scales by 32 to keep the sigmoid away from saturation.
     for (auto *sample : {&down, &up})
@@ -364,8 +366,8 @@ void check_verify_hc(Type type, unsigned tokens, bool inject) {
         auto *r = state.ptr + row * 8192;
         const float *block = inject ? previous.ptr + row * 2048 : nullptr;
         auto *mixed = tmp.take(n * 2048);
-        auto *inj = tmp.take(n * 4);
-        residual::Workspace work{tmp.activations(n * 8192), tmp.take(n * 8192), tmp.take(n * 260),
+        auto *inj = final ? nullptr : tmp.take(n * 4);
+        residual::Workspace work{tmp.activations(n * 8192), tmp.take(n * 8192), tmp.take(n * rows),
                                  tmp.take(n * 256), tmp.take(n * 8192)};
         work.decode_up = true;
         work.next_input = tmp.activations(n * 2048);
@@ -386,8 +388,10 @@ void check_verify_hc(Type type, unsigned tokens, bool inject) {
     const auto batch = run(tokens, 0);
     if (state.read(x.size()) != expected_state)
         throw std::runtime_error("HC residual mismatch");
-    constexpr size_t bytes[] = {8192 * 4, 260 * 4, 2048 * 4, 4 * 4, 64 * 4, 2048};
+    const size_t bytes[] = {8192 * 4, rows * 4, 2048 * 4, 4 * 4, 64 * 4, 2048};
     for (unsigned i = 0; i < batch.size(); ++i) {
+        if (!batch[i])
+            continue;
         const auto n = bytes[i];
         std::vector<char> expected(n * tokens), actual(n * tokens);
         for (unsigned t = 0; t < tokens; ++t)
@@ -396,6 +400,27 @@ void check_verify_hc(Type type, unsigned tokens, bool inject) {
         if (actual != expected)
             throw std::runtime_error("HC mismatch at plane " + std::to_string(i) +
                                      " tokens=" + std::to_string(tokens));
+    }
+}
+
+void check_batch_candidates() {
+    constexpr unsigned rows = 8, first = 124160;
+    for (unsigned width : {513u, first}) {
+        std::vector<float> logits(rows * width, -1.f);
+        for (unsigned t = 0; t < rows; ++t) {
+            auto *row = logits.data() + t * width;
+            row[width - 1] = row[17 * t] = float(t);
+        }
+        logits[3 * width + 5] = NAN;
+        Buffer<float> input(logits.size());
+        input.upload(logits);
+        Buffer<GreedyCandidate> output(rows), partial(rows * vocab_candidate_partials);
+        check(vocab_candidate(input.ptr, width, first, output.ptr, partial.ptr, nullptr, nullptr, rows));
+        const auto result = output.read(rows);
+        for (unsigned t = 0; t < rows; ++t)
+            if (result[t].index != first + 17 * t || result[t].value != float(t) ||
+                result[t].nonfinite != unsigned(t == 3))
+                throw std::runtime_error("batched greedy row mismatch");
     }
 }
 
@@ -499,6 +524,10 @@ void check_draft_kv() {
     Buffer<float> norm(kv), input(7 * width), output(7 * width), index_data(512 * width);
     norm.upload(std::vector<float>(kv, 1.f));
     input.upload(projection.x);
+    Buffer<int8_t> x(7 * width);
+    Buffer<float> factors(7 * width / 32);
+    const Activations ready{x.ptr, factors.ptr};
+    check(quantize(input.ptr, ready, 7, width, nullptr));
     std::vector<float> fp(512 * width);
     for (unsigned i = 0; i < fp.size(); ++i)
         fp[i] = (int((i * 73u) % 101) - 50) * 0.0001f;
@@ -527,7 +556,7 @@ void check_draft_kv() {
                 const engine::Linear batch{0, nullptr, n};
                 const engine::Scratch tmp{scratch.ptr, 4 << 20};
                 if (fill)
-                    engine::fill_qsa(batch, tmp, opts, gqa, cache, qsa, pos, input.ptr, {});
+                    engine::fill_qsa(batch, tmp, opts, gqa, cache, qsa, pos, input.ptr, ready);
                 else
                     engine::run_qsa(batch, tmp, opts, attention::QueryLayout::sigmoid_gate,
                                     gqa, cache, qsa, pos, input.ptr, {}, output.ptr, nullptr, false);
@@ -673,9 +702,11 @@ int main(int argc, char **argv) {
             return 0;
         if (argc == 2 && std::string_view(argv[1]) == "--verify-hc") {
             for (auto type : {Type::q8, Type::iq4})
-                for (unsigned n = 2; n <= 8; ++n)
+                for (unsigned n = 2; n <= 8; ++n) {
                     for (bool inject : {false, true})
                         check_verify_hc(type, n, inject);
+                    check_verify_hc(type, n, false, true);
+                }
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-flash") {
@@ -683,6 +714,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-draft") {
+            check_batch_candidates();
             check_draft_kv();
             check_draft_eh(Type::iq4);
             check_draft_eh(Type::q8);

@@ -26,11 +26,11 @@ inline uint32_t greedy_choice(const GreedyCandidate &a, const GreedyCandidate &b
 
 // Reduce one vocabulary shard after projection and softcap. Every element is
 // checked for NaN/Inf; first maximum within the shard follows vocabulary order.
-// Partial storage holds vocab_candidate_partials entries.
+// Partial storage holds vocab_candidate_partials entries per row.
 constexpr unsigned vocab_candidate_partials = 32;
 hipError_t vocab_candidate(const float *logits, unsigned width, unsigned first,
                            GreedyCandidate *out, GreedyCandidate *partials,
-                           hipStream_t stream, const uint32_t *allowed = nullptr);
+                           hipStream_t stream, const uint32_t *allowed = nullptr, unsigned rows = 1);
 
 // One vocabulary shard per GPU, one partition function per input position.
 hipError_t log_partition(const float *logits, unsigned width, unsigned first,

@@ -179,6 +179,15 @@ int main(int argc, char **argv) try {
                 std::cerr << " decode_ms=" << decode_ms / (count - 4);
             std::cerr << '\n';
         }
+        // All widths matched the same reference. Delimit multiline JSON with NUL.
+        if (std::getenv("MINFER_MTP_OUTPUT")) {
+            for (auto id : reference) {
+                if (stop(id))
+                    break;
+                std::cout << tokenizer.piece(id);
+            }
+            std::cout.put('\0');
+        }
     }
     return 0;
 } catch (const std::exception &e) {

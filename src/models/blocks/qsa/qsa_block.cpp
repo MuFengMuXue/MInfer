@@ -44,8 +44,14 @@ void fill_qsa(Linear batch, Scratch tmp, attention::Options options, const GqaWe
     auto x = tmp.activations(batch.n * w.key->layout.k);
     auto *key = tmp.take(batch.n * kv);
     auto *value = tmp.take(batch.n * kv);
-    batch.shared(input, ready, x, {{*w.key, key, "draft K"}, {*w.value, value, "draft V"}},
-                 {tmp.next, tmp.left});
+    if (batch.n >= 2 && batch.n <= 8 && ready.values && ready.scales &&
+        quant::verify_q8_supported(*w.key) && quant::verify_q8_supported(*w.value)) {
+        core::check(quant::verify_q8(*w.key, ready, batch.n, key, batch.stream), batch.rank, "draft K");
+        core::check(quant::verify_q8(*w.value, ready, batch.n, value, batch.stream), batch.rank, "draft V");
+    } else {
+        batch.shared(input, ready, x, {{*w.key, key, "draft K"}, {*w.value, value, "draft V"}},
+                     {tmp.next, tmp.left});
+    }
     const attention::Input projected{nullptr, key, value, w.query_norm, w.key_norm};
     core::check(attention::append(options, cache, {}, position, batch.n,
                                   attention::QueryLayout::sigmoid_gate, projected, {}, nullptr,

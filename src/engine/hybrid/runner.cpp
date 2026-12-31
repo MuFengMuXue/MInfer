@@ -617,7 +617,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
         if (shared_q8 && !plan.final_logit_cap() && quant::verify_q8_supported(card.output_weight)) {
             auto tmp = card.scratch;
             const auto a = tmp.activations(B * shape.hidden);
-            for (unsigned i = 0; i < B; ++i) {
+            const bool mixed = paired_hc && card.path.finish_verify(tmp, card.final_mixer, B, a);
+            for (unsigned i = 0; !mixed && i < B; ++i) {
                 const auto *input = card.path.finish(tmp, card.final_mixer, i, 1);
                 const quant::Activations row{a.values + i * shape.hidden,
                                              a.scales + i * (shape.hidden / 32)};
@@ -952,14 +953,21 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                         auto &card = *cards[r];
                         const auto &bs = card.bound.at(si);
                         const auto state = sess.layer(r, step.state_id);
-                        card.prepare_block(bs, ffn, n, pending_block[r], pending_peer[r], [&] {
-                            card.apply_ple(bs, state.ple, pos, rows);
-                        });
-                        if (fill && spec.attention == model::Attention::qsa &&
-                            enabled("MINFER_MTP_KV_ONLY", true)) {
+                        const bool kv_only = fill && spec.attention == model::Attention::qsa &&
+                                             enabled("MINFER_MTP_KV_ONLY", true);
+                        const bool batch_fill = kv_only && n >= 2 && n <= max_verify &&
+                                                enabled("MINFER_MTP_HC", true);
+                        if (batch_fill)
+                            card.path.prepare_rows(card.scratch, bs.attn_mixer, n, nullptr, true, true);
+                        else
+                            card.prepare_block(bs, ffn, n, pending_block[r], pending_peer[r], [&] {
+                                card.apply_ple(bs, state.ple, pos, rows);
+                            });
+                        if (kv_only) {
+                            const auto ready = batch_fill ? card.path.ready_row(0) : card.path.ready_input();
                             fill_qsa({r, card.stream, n}, card.scratch, bs.options(card.attention),
                                      bs.gqa, state.kv, {card.index, state.index, bs.index}, pos,
-                                     card.path.input(), card.path.ready_input());
+                                     card.path.input(), ready);
                             continue;
                         }
                         auto *peer = publish ? pair.peer_inbox(r) : nullptr;

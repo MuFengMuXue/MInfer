@@ -39,9 +39,9 @@ hipError_t mix_verify(Groups s, unsigned tokens, Weights w, float *state, Worksp
                       float *injection, const float *previous, hipStream_t stream, bool fuse_norm) {
     using quant::Type;
     if (!decode_up_mixed_supported(s, w.up) || w.down.layout.k != 8192 ||
-        w.down.layout.rows != 260 || !quant::dense_supported(w.down, 1))
+        w.down.layout.rows != (injection ? 260 : 256) || !quant::dense_supported(w.down, 1))
         return hipErrorNotSupported;
-    if (tokens < 2 || tokens > 8)
+    if (tokens < 2 || tokens > 8 || (previous && !injection))
         return hipErrorInvalidValue;
     if (previous && !std::getenv("MINFER_INJECT_NORM") &&
         !std::getenv("MINFER_INJECT_NORM_SPLIT") && !std::getenv("MINFER_INJECT_NORM_MULTIWAVE") &&
@@ -65,7 +65,8 @@ hipError_t mix_verify(Groups s, unsigned tokens, Weights w, float *state, Worksp
     }
     auto launch = [&]<unsigned N>() -> hipError_t {
         auto down = [&]<Type T>() {
-            verify_down<T, N><<<260, 256, 0, stream>>>(w.down.payload, w.down.layout.payload_stride,
+            verify_down<T, N><<<unsigned(w.down.layout.rows), 256, 0, stream>>>(
+                w.down.payload, w.down.layout.payload_stride,
                 reinterpret_cast<const uint16_t *>(w.down.scales), tmp.x, tmp.projected);
         };
         if (w.down.layout.type == Type::q8)

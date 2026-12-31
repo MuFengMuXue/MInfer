@@ -39,6 +39,7 @@ public:
     void prepare_rows(Scratch tmp, residual::Weights weights, unsigned n, const float *previous,
                       bool quantize_next, bool verify);
     void update(const float *block, unsigned n, const uint16_t *peer = nullptr);
+    bool finish_verify(Scratch tmp, residual::Weights weights, unsigned n, quant::Activations output);
     const float *finish(Scratch tmp, residual::Weights weights, unsigned start, unsigned n);
 
     model::Residual kind() const { return kind_; }

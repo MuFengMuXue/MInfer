@@ -77,6 +77,8 @@ template<bool masked>
 __global__ __launch_bounds__(candidate_threads)
 void vocab_candidate_partial(const float *row, unsigned width, unsigned first,
                              GreedyCandidate *partials, const uint32_t *allowed) {
+    row += size_t(blockIdx.y) * width;
+    partials += blockIdx.y * gridDim.x;
     __shared__ float values[candidate_waves];
     __shared__ unsigned indices[candidate_waves];
     __shared__ unsigned nonfinite[candidate_waves];
@@ -118,12 +120,13 @@ void vocab_candidate_partial(const float *row, unsigned width, unsigned first,
 __global__ void vocab_candidate_final(const GreedyCandidate *partials, unsigned count,
                                       GreedyCandidate *out) {
     const unsigned tid = threadIdx.x;
+    partials += blockIdx.x * count;
     float value = tid < count ? partials[tid].value : -INFINITY;
     unsigned index = tid < count ? partials[tid].index : UINT32_MAX;
     unsigned bad = tid < count ? partials[tid].nonfinite : 0;
     wave_reduce_candidate(value, index, bad);
     if (tid == 0)
-        out[0] = {value, index, bad};
+        out[blockIdx.x] = {value, index, bad};
 }
 
 __global__ void add(const float *a, const float *b, float *out, unsigned count) {
@@ -156,20 +159,21 @@ hipError_t softcap(float *values, unsigned count, float cap, hipStream_t stream)
 
 hipError_t vocab_candidate(const float *logits, unsigned width, unsigned first,
                            GreedyCandidate *out, GreedyCandidate *partials,
-                           hipStream_t stream, const uint32_t *allowed) {
-    if (!logits || !out || !partials || !width || first > UINT32_MAX - width)
+                           hipStream_t stream, const uint32_t *allowed, unsigned rows) {
+    if (!logits || !out || !partials || !width || !rows || rows > 65535 || first > UINT32_MAX - width)
         return hipErrorInvalidValue;
     const unsigned blocks = std::min(vocab_candidate_partials,
                                      (width + candidate_threads - 1) / candidate_threads);
+    const dim3 grid(blocks, rows);
     if (allowed)
-        vocab_candidate_partial<true><<<blocks, candidate_threads, 0, stream>>>(
+        vocab_candidate_partial<true><<<grid, candidate_threads, 0, stream>>>(
             logits, width, first, partials, allowed);
     else
-        vocab_candidate_partial<false><<<blocks, candidate_threads, 0, stream>>>(
+        vocab_candidate_partial<false><<<grid, candidate_threads, 0, stream>>>(
             logits, width, first, partials, nullptr);
     if (auto status = hipGetLastError(); status != hipSuccess)
         return status;
-    vocab_candidate_final<<<1, 64, 0, stream>>>(partials, blocks, out);
+    vocab_candidate_final<<<rows, 64, 0, stream>>>(partials, blocks, out);
     return hipGetLastError();
 }
 

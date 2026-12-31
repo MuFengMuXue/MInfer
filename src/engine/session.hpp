@@ -8,6 +8,8 @@
 #include <array>
 #include <memory>
 
+namespace minfer::gdn { struct Snapshots; }
+
 namespace minfer::engine {
 
 // Pair of rank streams shared by all slots of one execution resource.
@@ -74,6 +76,7 @@ private:
     // One snapshot per possible partial commit. Captured graphs retain these addresses.
     unsigned planes{};
     void prepare_verify(unsigned width);
+    gdn::Snapshots reserve_gdn_snapshots(unsigned rank, unsigned id, unsigned rows);
     void capture_row(unsigned rank, unsigned id, bool ple, unsigned row);
     void commit_prefix(std::span<const uint32_t> tokens);
     struct Prefix {

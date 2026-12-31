@@ -32,9 +32,16 @@ struct Quantized {
             float peak = 0;
             for (float v : block)
                 peak = std::max(peak, std::abs(v));
-            scales[b] = peak / 127.f;
-            for (unsigned i = 0; i < 32; ++i)
-                bytes[b * 32 + i] = peak ? int8_t(std::round(block[i] / scales[b])) : 0;
+            // gfx906 quantize_value uses reciprocal multiplication and an FMA
+            // for the fractional part of roundf. Rounding the quotient first
+            // can move a value just below a half-integer onto the tie.
+            scales[b] = peak * (1.f / 127.f);
+            const float inv = scales[b] ? 1.f / scales[b] : 0.f;
+            for (unsigned i = 0; i < 32; ++i) {
+                const float whole = std::trunc(block[i] * inv);
+                const float fraction = std::fma(block[i], inv, -whole);
+                bytes[b * 32 + i] = int8_t(whole + std::round(fraction));
+            }
         }
     }
 };

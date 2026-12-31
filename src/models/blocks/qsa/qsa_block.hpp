@@ -11,6 +11,12 @@ struct QsaIndex {
     const qsa::Weights &weights;
 };
 
+// Returns false before enqueueing work if the decode layout is unsupported.
+bool verify_qsa(Linear batch, Scratch tmp, attention::Options options, attention::QueryLayout layout,
+                const GqaWeights &weights, attention::Cache cache, QsaIndex index, unsigned position,
+                const float *input, quant::Activations ready, float *output,
+                const unsigned *position_device, qsa::Selection selection);
+
 bool run_qsa(Linear batch, Scratch tmp, attention::Options options, attention::QueryLayout layout,
              const GqaWeights &weights, attention::Cache cache, QsaIndex index, unsigned position,
              const float *input, quant::Activations ready, float *output, float *peer, bool bf16,

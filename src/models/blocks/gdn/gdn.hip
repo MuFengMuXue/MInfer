@@ -30,6 +30,43 @@ bool decode_projection_supported(Shape s, const quant::Binding &w, unsigned toke
            w.layout.k == 2048 && w.layout.rows == 2048 && quant::dense_supported(w, tokens);
 }
 
+hipError_t verify(Shape s, Weights w, State state, Snapshots snapshots,
+                  const float *qkvz, const float *ba, Outputs out, float *prepared,
+                  unsigned tokens, hipStream_t stream) {
+    const auto channels = s.channels();
+    if (tokens < 2 || tokens > 8 || s.keys != 8 || s.values != 16 ||
+        !snapshots.first.history || !snapshots.first.matrix ||
+        snapshots.pitch_floats < 3 * channels + s.values * width * width ||
+        !state.matrix || !state.history || !w.conv || !w.bias || !w.a || !w.norm ||
+        !qkvz || !ba || !out.conv || !out.core || !out.output_x.values ||
+        !out.output_x.scales || !prepared || !(s.epsilon > 0))
+        return hipErrorInvalidValue;
+    convolve<0, true><<<channels / width, width, 0, stream>>>(
+        tokens, channels, channels + s.values * width, qkvz, w.conv, state.history, out.conv,
+        snapshots.first.history, snapshots.pitch_floats);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    float *gates = prepared + tokens * 2 * s.keys * width;
+    prepare_scan<<<tokens * s.keys, lanes, 0, stream>>>(
+        s, w, out.conv, ba, prepared, gates, channels);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    update_dual<true><<<s.values * (width / dual_columns), lanes, 0, stream>>>(
+        s, prepared, state.matrix, gates, out.conv, out.core, tokens, channels,
+        snapshots.first.matrix, snapshots.pitch_floats);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    const auto finish = [&]<OutputGate Gate>() {
+        normalize_output<Gate, true><<<tokens * s.values, width, 0, stream>>>(
+            out.core, qkvz + channels, w.norm, s.epsilon, out.output_x, tokens, channels, s.values);
+    };
+    if (s.gate == OutputGate::silu)
+        finish.template operator()<OutputGate::silu>();
+    else
+        finish.template operator()<OutputGate::sigmoid>();
+    return hipGetLastError();
+}
+
 hipError_t step(Shape s, Weights w, State state, const float *qkvz, const float *ba, Outputs out,
                 hipStream_t stream) {
     return apply(s, w, state, qkvz, ba, out, 1, stream);

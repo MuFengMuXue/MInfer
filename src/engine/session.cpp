@@ -1,5 +1,6 @@
 #include "engine/session.hpp"
 #include "runtime/device.hpp"
+#include "models/blocks/gdn/gdn.hpp"
 #include <algorithm>
 #include <utility>
 
@@ -143,6 +144,21 @@ void Session::prepare_verify(unsigned width) {
         card.captured = 0;
     }
     guard.restore();
+}
+
+// The batched recurrence writes every partial prefix directly on the rank
+// stream. As with capture_row, graph replay restores this accounting.
+gdn::Snapshots Session::reserve_gdn_snapshots(unsigned rank, unsigned id, unsigned rows) {
+    auto &card = cards.at(rank);
+    const auto &slot = layout.layers.at(id);
+    if (phase != Phase::pending || !card.snapshots || !slot.recurrent || rows != planes + 1 ||
+        slot.convolution > layout.history_bytes || slot.gdn_bytes > layout.history_bytes - slot.convolution ||
+        layout.history_bytes % sizeof(float))
+        throw std::logic_error("invalid verification GDN snapshots");
+    card.captured += planes * slot.gdn_bytes;
+    return {{reinterpret_cast<float *>(card.snapshots + slot.convolution),
+             reinterpret_cast<float *>(card.snapshots + slot.recurrence)},
+            layout.history_bytes / sizeof(float)};
 }
 
 // Called on the layer's rank stream before the next row mutates its history.

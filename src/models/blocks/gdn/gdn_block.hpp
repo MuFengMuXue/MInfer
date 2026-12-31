@@ -19,6 +19,8 @@ struct GdnVerify {
     Scratch tmp{};
     bool project(Linear batch, Scratch scratch, const GdnWeights &w,
                  quant::Activations first, unsigned tokens);
+    void finish_batch(Linear batch, gdn::Shape shape, const GdnWeights &w, gdn::State state,
+                      gdn::Snapshots snapshots, float *output) const;
     void finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
                 gdn::State state, gdn::Scan scan, float *output) const;
 };

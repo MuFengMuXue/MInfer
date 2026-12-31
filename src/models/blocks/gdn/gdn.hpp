@@ -7,6 +7,13 @@
 
 namespace minfer::gdn {
 
+// All non-final verification rows write their state into separate session
+// history planes. The final row writes the live state.
+struct Snapshots {
+    State first;
+    size_t pitch_floats;
+};
+
 struct Outputs {
     float *conv, *core, *gated;
     // Optional grouped linear output for the output projection.
@@ -15,6 +22,10 @@ struct Outputs {
     const quant::Binding *projection{};
     float *projected{};
 };
+
+hipError_t verify(Shape shape, Weights weights, State state, Snapshots snapshots,
+                  const float *qkvz, const float *ba, Outputs out, float *prepared,
+                  unsigned tokens, hipStream_t stream);
 
 bool decode_projection_supported(Shape s, const quant::Binding &w, unsigned tokens);
 

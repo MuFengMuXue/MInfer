@@ -472,8 +472,11 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
         replay_verify(positions, inputs, ple_rows))
         return;
     const bool paired_hc = causal && enabled("MINFER_MTP_HC", true);
+    const bool verify_gdn = causal && enabled("MINFER_MTP_GDN", true);
     const bool verify_moe = causal && enabled("MINFER_MTP_MOE", true);
     const bool shared_q8 = causal && enabled("MINFER_MTP_GEMV", true);
+    const bool batch_qsa = shared_q8 && enabled("MINFER_MTP_QSA", true) &&
+        enabled("MINFER_ATTN_OUTPUT_QUANT", true) && enabled("MINFER_ATTN_DECODE_OUTPUT_QUANT", true);
     std::array<const float *, 2> pending_block{};
     const auto steps = plan.steps();
     for (int r = first; r < end; ++r) {
@@ -535,6 +538,17 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                         continue;
                     }
                 }
+                if (batch_qsa && !ffn && spec.attention == model::Attention::qsa &&
+                    card.path.ready_layout_row(0) == ActivationLayout::token_major) {
+                    const auto state = session().layer(r, step.state_id);
+                    auto options = bound.options(card.attention);
+                    options.dense_flash = false;
+                    if (verify_qsa({r, card.stream, B}, card.scratch, options, shape.query_layout,
+                                   bound.gqa, state.kv, {card.index, state.index, bound.index},
+                                   positions.front(), card.path.input(), card.path.ready_row(0),
+                                   out_ptr[r], capturing ? card.position_dev : nullptr, selection))
+                        continue;
+                }
                 GdnVerify projected;
                 const Linear single{r, card.stream, 1};
                 if (shared_q8 && !ffn && spec.attention == model::Attention::gdn &&
@@ -542,6 +556,13 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                     const gdn::Shape local{shape.key_heads / 2, shape.value_heads / 2,
                                            card.path.shape().epsilon, shape.gdn_gate};
                     const auto state = session().layer(r, step.state_id).gdn;
+                    if (verify_gdn && card.gdn_scan.decode == gdn::DecodeUpdate::ordered &&
+                        local.keys == 8 && local.values == 16 &&
+                        gdn::decode_projection_supported(local, *bound.gdn.output, 1)) {
+                        const auto snapshots = session().reserve_gdn_snapshots(r, step.state_id, B);
+                        projected.finish_batch(single, local, bound.gdn, state, snapshots, out_ptr[r]);
+                        continue;
+                    }
                     for (unsigned i = 0; i < B; ++i) {
                         projected.finish(i, single, local, bound.gdn, state, card.gdn_scan,
                                          out_ptr[r] + i * shape.hidden);

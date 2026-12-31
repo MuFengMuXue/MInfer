@@ -28,9 +28,11 @@ __global__ void prepare_scan(Shape s, Weights w, const float *conv, const float 
 // Each lane pair keeps identical state. The low lane computes the current
 // output while the high lane predicts the next token in the same row order.
 constexpr unsigned dual_columns = lanes / 2;
+template <bool Verify = false>
 __global__ __launch_bounds__(lanes, 1)
 void update_dual(Shape s, const float *qk, float *matrix, const float *gates, const float *conv,
-                 float *core, unsigned tokens, unsigned channels) {
+                 float *core, unsigned tokens, unsigned channels, float *snapshots = nullptr,
+                 size_t pitch_floats = 0) {
     static_assert(width == 2 * lanes);
     constexpr unsigned blocks_per_head = width / dual_columns;
     const unsigned lane = threadIdx.x, h = blockIdx.x / blocks_per_head;
@@ -56,7 +58,7 @@ void update_dual(Shape s, const float *qk, float *matrix, const float *gates, co
     float decay = gates[s.values + h];
 #pragma unroll
     for (unsigned i = 0; i < width; ++i) {
-        if (i % 16 == 0)
+        if (i % (Verify ? 8 : 16) == 0)
             __builtin_amdgcn_sched_barrier(0);
         prediction = fmaf(state[i] * decay, panel[0][i], prediction);
     }
@@ -76,7 +78,7 @@ void update_dual(Shape s, const float *qk, float *matrix, const float *gates, co
         const float *coeff = panel[predict ? 1 - cur : 2];
 #pragma unroll
         for (unsigned i = 0; i < width; ++i) {
-            if (i % 16 == 0)
+            if (i % (Verify ? 8 : 16) == 0)
                 __builtin_amdgcn_sched_barrier(0);
             // Round K * delta first. Tie the FMA destination to the old
             // state register to avoid spilling the 128 loop-carried values.
@@ -87,13 +89,26 @@ void update_dual(Shape s, const float *qk, float *matrix, const float *gates, co
         prediction = __shfl(sum, lane % dual_columns + dual_columns, lanes);
         if (!predict)
             core[(j * s.values + h) * width + t] = sum * rsqrtf(float(width));
+        // Only the low lane of each pair publishes this column. Keep the state
+        // live for the next token instead of reloading a full matrix.
+        if constexpr (Verify) {
+            if (!predict) {
+                float *dst = j + 1 == tokens ? column
+                    : snapshots + j * pitch_floats + h * width * width + t;
+#pragma unroll
+                for (unsigned i = 0; i < width; ++i)
+                    dst[i * width] = state[i];
+            }
+        }
         decay = next_decay;
         __syncthreads();
     }
-    if (!predict) {
+    if constexpr (!Verify) {
+        if (!predict) {
 #pragma unroll
-        for (unsigned i = 0; i < width; ++i)
-            column[i * width] = state[i];
+            for (unsigned i = 0; i < width; ++i)
+                column[i * width] = state[i];
+        }
     }
 }
 

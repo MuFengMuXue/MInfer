@@ -109,6 +109,19 @@ bool GdnVerify::project(Linear batch, Scratch scratch, const GdnWeights &w,
     return true;
 }
 
+void GdnVerify::finish_batch(Linear batch, gdn::Shape shape, const GdnWeights &w,
+                             gdn::State state, gdn::Snapshots snapshots, float *output) const {
+    const unsigned width = shape.values * shape.width;
+    auto work = tmp;
+    const auto x = work.activations(count * width);
+    gdn::Outputs out{work.take(count * shape.channels()), work.take(count * width), nullptr, x};
+    auto *prepared = work.take(count * (2 * shape.keys * shape.width + 2 * shape.values));
+    core::check(gdn::verify(shape, w.recurrence, state, snapshots, qkvz, ba, out, prepared,
+                            count, batch.stream), batch.rank, "verification GDN recurrence");
+    core::check(quant::verify_q8(*w.output, x, count, output, batch.stream),
+                batch.rank, "verification GDN output");
+}
+
 void GdnVerify::finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWeights &w,
                      gdn::State state, gdn::Scan scan, float *output) const {
     const size_t width = size_t(shape.values) * shape.width;

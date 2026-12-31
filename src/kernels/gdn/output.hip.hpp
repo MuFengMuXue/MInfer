@@ -40,7 +40,7 @@ __global__ void normalize(const float *core, const float *z, const float *norm, 
 
 // Normalize and quantization epilogue: each block is one (token, value head)
 // and width==128 matches one grouped K/128 segment.
-template <OutputGate Gate>
+template <OutputGate Gate, bool TokenMajor = false>
 __global__ void normalize_output(const float *core, const float *z, const float *norm, float epsilon,
                                  quant::Activations out, unsigned tokens, unsigned channels,
                                  unsigned values, float *history = nullptr,
@@ -57,7 +57,7 @@ __global__ void normalize_output(const float *core, const float *z, const float 
                     output_gate<Gate>(z[i + token * channels]);
     const size_t k0 = size_t(head) * width + threadIdx.x;
     const size_t gi = (k0 / 128) * size_t(tokens) * 128 + size_t(token) * 128 + (k0 % 128);
-    quant::quantize_value(v, out, gi);
+    quant::quantize_value(v, out, TokenMajor ? i : gi);
 }
 
 // One wave normalizes both halves of a head in head_sum order. Replicate the

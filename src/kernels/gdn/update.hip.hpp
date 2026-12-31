@@ -5,9 +5,10 @@
 
 namespace minfer::gdn {
 namespace {
-template <unsigned Tile = 0>
+template <unsigned Tile = 0, bool Verify = false>
 __global__ void convolve(unsigned tokens, unsigned channels, unsigned stride, const float *input,
-                         const float *filter, float *history, float *out) {
+                         const float *filter, float *history, float *out,
+                         float *snapshots = nullptr, size_t pitch_floats = 0) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels)
         return;
@@ -26,6 +27,15 @@ __global__ void convolve(unsigned tokens, unsigned channels, unsigned stride, co
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if constexpr (Verify) {
+            static_assert(!Tile);
+            if (j + 1 < tokens) {
+                auto *dst = snapshots + j * pitch_floats + c;
+                dst[0] = h0;
+                dst[channels] = h1;
+                dst[2 * channels] = h2;
+            }
+        }
     }
     if constexpr (Tile) {
         static_assert(Tile >= 3);

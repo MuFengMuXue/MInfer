@@ -44,6 +44,8 @@ HybridRunner::Card::~Card() {
             (void)hipHostFree(ple_rows_host);
         if (scalar_workspace)
             (void)hipFree(scalar_workspace);
+        if (draft_table)
+            (void)hipFree(draft_table);
         (void)hipFree(storage);
         if (moe_decode_counts)
             (void)hipFree(moe_decode_counts);

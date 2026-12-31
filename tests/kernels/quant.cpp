@@ -1,4 +1,6 @@
 #include "runtime/device.hpp"
+#include "models/blocks/qsa/qsa_block.hpp"
+#include <tuple>
 #include "models/blocks/common/scratch.hpp"
 #include "models/blocks/residual/residual.hpp"
 #include "kernels/gemm/matmul.hpp"
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -396,6 +399,93 @@ void check_verify_hc(Type type, unsigned tokens, bool inject) {
     }
 }
 
+void check_draft_eh(Type type) {
+    constexpr unsigned width = 2048;
+    Sample s(type, width, 2 * width, 20, RowPolicy::automatic);
+    Buffer<char> weights(s.packed.size());
+    weights.upload(s.packed);
+    const Binding w{s.l, weights.ptr, weights.ptr + s.l.scale_offset};
+    Buffer<float> input(s.x.size()), joined(28 * 2 * width), output(28 * width);
+    Buffer<int8_t> values(28 * 2 * width);
+    Buffer<float> scales(28 * 2 * width / 32);
+    const Activations x{values.ptr, scales.ptr};
+    input.upload(s.x);
+    for (unsigned n = 1; n <= 7; ++n) {
+        std::vector<float> pairs(n * 8 * width);
+        for (unsigned r = 0; r < 4 * n; ++r) {
+            auto *dst = pairs.data() + r * 2 * width;
+            std::copy_n(s.x.data() + r / 4 * width, width, dst);
+            std::copy_n(s.x.data() + (n + r) * width, width, dst + width);
+        }
+        joined.upload(pairs);
+        check(project_quantized(w, joined.ptr, x, output.ptr, n * 4, nullptr));
+        const auto expected = output.read(n * 4 * width);
+        check(hipMemset(output.ptr, 0xff, expected.size() * sizeof(float)));
+        check(draft_eh(w, input.ptr, x, n, output.ptr, nullptr));
+        const auto actual = output.read(expected.size());
+        if (std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)))
+            throw std::runtime_error("draft EH mismatch for tokens=" + std::to_string(n));
+    }
+}
+
+void check_draft_kv() {
+    constexpr unsigned capacity = 2304, width = 2048, kv = 256, size = capacity * kv;
+    Sample projection(Type::q8, 4096, width, 7, RowPolicy::automatic);
+    Buffer<char> weights(projection.packed.size()), scratch(4 << 20);
+    weights.upload(projection.packed);
+    auto matrix = [&](unsigned rows) {
+        return Binding{layout(Type::q8, width, rows, RowPolicy::automatic), weights.ptr,
+                       weights.ptr + projection.l.scale_offset};
+    };
+    const auto query = matrix(4096), key = matrix(kv), out = matrix(width);
+    auto value = key;
+    value.payload += kv * key.layout.payload_stride;
+    value.scales += kv * key.layout.scale_stride;
+    Buffer<float> norm(kv), input(7 * width), output(7 * width), index_data(512 * width);
+    norm.upload(std::vector<float>(kv, 1.f));
+    input.upload(projection.x);
+    std::vector<float> fp(512 * width);
+    for (unsigned i = 0; i < fp.size(); ++i)
+        fp[i] = (int((i * 73u) % 101) - 50) * 0.0001f;
+    index_data.upload(fp);
+    auto index_matrix = [&](unsigned rows) {
+        return Binding{layout(Type::f32, width, rows, RowPolicy::automatic),
+                       reinterpret_cast<char *>(index_data.ptr), nullptr};
+    };
+    const engine::GqaWeights gqa{&query, &key, &value, &out, norm.ptr, norm.ptr};
+    const qsa::Weights index{index_matrix(512), index_matrix(128), norm.ptr, norm.ptr};
+    const attention::Options opts{{64, 1000000.f, 1e-6f}};
+    constexpr unsigned history = capacity * 128 + capacity / 4 * 128;
+    Buffer<int8_t> data(2 * size);
+    Buffer<uint16_t> scales(2 * size / 32), keys(history);
+    for (bool blocked : {false, true}) {
+        attention::Cache cache{capacity, capacity, {8, 1, kv, 0, blocked, blocked},
+                               {data.ptr, scales.ptr}, {data.ptr + size, scales.ptr + size / 32}};
+        engine::QsaIndex qsa{{4, 128, 4, 2048, opts.rotation, true, false, blocked},
+                             {keys.ptr, keys.ptr + capacity * 128}, index};
+        auto run = [&](bool fill) {
+            check(hipMemset(data.ptr, 0, 2 * size));
+            check(hipMemset(scales.ptr, 0, 2 * size / 32 * sizeof(uint16_t)));
+            check(hipMemset(keys.ptr, 0, history * sizeof(uint16_t)));
+            unsigned pos = 2047;
+            for (unsigned n : {7u, 1u, 1u, 3u}) {
+                const engine::Linear batch{0, nullptr, n};
+                const engine::Scratch tmp{scratch.ptr, 4 << 20};
+                if (fill)
+                    engine::fill_qsa(batch, tmp, opts, gqa, cache, qsa, pos, input.ptr, {});
+                else
+                    engine::run_qsa(batch, tmp, opts, attention::QueryLayout::sigmoid_gate,
+                                    gqa, cache, qsa, pos, input.ptr, {}, output.ptr, nullptr, false);
+                pos += n;
+            }
+            return std::tuple{data.read(2 * size), scales.read(2 * size / 32), keys.read(history)};
+        };
+        const auto reference = run(false);
+        if (run(true) != reference)
+            throw std::runtime_error("draft KV or QSA index differs from full attention");
+    }
+}
+
 void check_verify_q8(unsigned rows) {
     constexpr unsigned k = 2048;
     Sample s(Type::q8, rows, k, 8, RowPolicy::automatic);
@@ -443,6 +533,57 @@ void check_verify_q8(unsigned rows) {
         const auto draft = output.read(rows);
         if (std::memcmp(draft.data(), ref.data(), rows * sizeof(float)))
             throw std::runtime_error("draft Q8 head differs from single-row GEMV");
+        Buffer<unsigned> table(draft_table_words(w)), workspace(256 + rows / 32);
+        check(build_draft_table(w, table.ptr, nullptr));
+        check(draft_shortlist(w, table.ptr, a, output.ptr, workspace.ptr, nullptr));
+        const auto screened = output.read(rows);
+        for (unsigned group = 0; group < rows / 32; ++group) {
+            unsigned kept = 0;
+            for (unsigned row = group; row < rows; row += rows / 32) {
+                if (screened[row] == -FLT_MAX)
+                    continue;
+                if (std::memcmp(&screened[row], &draft[row], sizeof(float)))
+                    throw std::runtime_error("shortlist Q8 score mismatch");
+                ++kept;
+            }
+            if (kept != 1)
+                throw std::runtime_error("shortlist group size mismatch");
+        }
+        // Independently score interleaved rows from the original Q8_0 blocks,
+        // including negative block scales and the upper half of each wave.
+        for (unsigned group = 0; group < 16; ++group) {
+            float best = -FLT_MAX;
+            unsigned winner = group;
+            for (unsigned row = group; row < rows; row += rows / 32) {
+                float score = 0, norm = 0;
+                for (unsigned b = 0; b < k / 32; ++b) {
+                    const auto *raw = s.raw.data() + (row * (k / 32) + b) * 34;
+                    const float scale = uint8_t(raw[1]) == 0xb8 ? -0.5f : 0.25f;
+                    int dot = 0;
+                    for (unsigned j = 0; j < 32; ++j) {
+                        const float weight = int8_t(raw[2 + j]) * scale;
+                        const int v = int(std::round(s.bytes[b * 32 + j] * (7.f / 127.f)));
+                        dot += weight < 0 ? -v : v;
+                        norm += std::abs(weight);
+                    }
+                    score = std::fma(float(dot), s.scales[b], score);
+                }
+                if (score * norm > best) {
+                    best = score * norm;
+                    winner = row;
+                }
+            }
+            if (screened[winner] == -FLT_MAX)
+                throw std::runtime_error("shortlist sign score mismatch");
+        }
+        // A zero vector ties every row. Each group must keep its lowest ID.
+        check(hipMemset(values.ptr, 0, k));
+        check(draft_shortlist(w, table.ptr, a, output.ptr, workspace.ptr, nullptr));
+        const auto tied = output.read(rows);
+        for (unsigned row = 0; row < rows; ++row)
+            if (tied[row] != (row < rows / 32 ? 0.f : -FLT_MAX))
+                throw std::runtime_error("shortlist tie mismatch");
+        values.upload(s.bytes);
     }
     std::array<std::array<double, rounds>, 2> us{};
     for (unsigned r = 0; r < rounds; ++r) {
@@ -480,6 +621,12 @@ int main(int argc, char **argv) {
                 for (unsigned n = 2; n <= 8; ++n)
                     for (bool inject : {false, true})
                         check_verify_hc(type, n, inject);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-draft") {
+            check_draft_kv();
+            check_draft_eh(Type::iq4);
+            check_draft_eh(Type::q8);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-q8") {

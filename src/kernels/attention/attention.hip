@@ -122,7 +122,7 @@ size_t split_flash_workspace(const Options &options, const Cache &cache, unsigne
 hipError_t append(Options options, Cache cache, Mask mask, unsigned position, unsigned tokens,
                   QueryLayout layout, Input in, Q8 query, float *output, hipStream_t stream,
                   quant::Activations output_quant, const unsigned *position_device,
-                  float *split_workspace) {
+                  float *split_workspace, bool cache_only) {
     const auto &s = cache.heads;
     const bool window = s.window && s.window < cache.capacity;
     const bool dynamic_position = position_device != nullptr;
@@ -133,8 +133,9 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
         !s.valid() || cache.rows > cache.capacity ||
         cache.rows < (window ? std::min(cache.capacity, s.window - 1 + tokens) : cache.capacity) ||
         !options.rotation.valid(s.width, options.qk_norm) || !options.valid_norms(in.query_norm, in.key_norm) ||
-        !valid(cache.key) || !valid(cache.value) || !valid(query) ||
-        !in.query || !in.key || !in.value || !output ||
+        !valid(cache.key) || !valid(cache.value) || !in.key || !in.value ||
+        (!cache_only && (!valid(query) || !in.query || !output)) ||
+        (cache_only && (output_quant.values || output_quant.scales)) ||
         (mask.flags && (!mask.group || mask.stride < max_end / mask.group)))
         return hipErrorInvalidValue;
     const bool blocked = s.block_key || s.block_value;
@@ -156,18 +157,23 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
     if (quant && !quantized_output_supported(options, cache, tokens))
         return hipErrorNotSupported;
     // The cache format must not depend on position, mask or batch size.
-    const dim3 prepare_grid(s.queries + 2 * s.kv_heads, tokens);
+    // prepare enumerates Q, K, V in order. Hide only the Q heads in its
+    // local descriptor, preserving the exact cache layout and RoPE math.
+    auto preparation = cache;
+    if (cache_only)
+        preparation.heads.queries = 0;
+    const dim3 prepare_grid(preparation.heads.queries + 2 * s.kv_heads, tokens);
     const dim3 grid(s.queries, tokens);
     auto launch = [&]<bool Gated, bool BlockKey, bool BlockValue, unsigned MaxWidth = 256,
                       bool Window = false>() {
         if (options.qk_norm == QkNorm::rms)
             prepare<QkNorm::rms, Gated, BlockKey, BlockValue, MaxWidth, Window>
-                <<<prepare_grid, 64, 0, stream>>>(options.rotation, options.normalize_value, cache, in, query, position, position_device);
+                <<<prepare_grid, 64, 0, stream>>>(options.rotation, options.normalize_value, preparation, in, query, position, position_device);
         else
             prepare<QkNorm::none, Gated, BlockKey, BlockValue, MaxWidth, Window>
-                <<<prepare_grid, 64, 0, stream>>>(options.rotation, options.normalize_value, cache, in, query, position, position_device);
+                <<<prepare_grid, 64, 0, stream>>>(options.rotation, options.normalize_value, preparation, in, query, position, position_device);
         const auto status = hipGetLastError();
-        if (status != hipSuccess)
+        if (status != hipSuccess || cache_only)
             return status;
         if (unit_split && split_workspace) {
             auto run_unit = [&]<unsigned Parts>() -> hipError_t {

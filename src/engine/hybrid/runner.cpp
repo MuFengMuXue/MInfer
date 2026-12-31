@@ -732,6 +732,12 @@ void HybridRunner::Card::greedy_output(unsigned row, float cap, bool draft) {
     auto tmp = scratch;
     const auto x = tmp.activations(shape.hidden);
     check(quant::quantize(input, x, 1, shape.hidden, stream), rank, "draft head quantization");
+    if (draft_table) {
+        auto *workspace = tmp.take<unsigned>(256 + shard_width / 32);
+        check(quant::draft_shortlist(output_weight, draft_table, x, scores, workspace, stream),
+              rank, "draft shortlist");
+        return;
+    }
     const quant::MatmulTarget head{&output_weight, scores};
     check(quant::matmul_shared(x, &head, 1, stream), rank, "draft head");
 }
@@ -949,6 +955,13 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                         card.prepare_block(bs, ffn, n, pending_block[r], pending_peer[r], [&] {
                             card.apply_ple(bs, state.ple, pos, rows);
                         });
+                        if (fill && spec.attention == model::Attention::qsa &&
+                            enabled("MINFER_MTP_KV_ONLY", true)) {
+                            fill_qsa({r, card.stream, n}, card.scratch, bs.options(card.attention),
+                                     bs.gqa, state.kv, {card.index, state.index, bs.index}, pos,
+                                     card.path.input(), card.path.ready_input());
+                            continue;
+                        }
                         auto *peer = publish ? pair.peer_inbox(r) : nullptr;
                         if (ffn)
                             published[r] = card.feed_forward(bs, n, partial[r], peer, bf16, batch_offset);

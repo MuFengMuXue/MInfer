@@ -170,7 +170,8 @@ Selection decode_selection(Index s, unsigned position) {
 }
 
 hipError_t select(Index s, State state, Weights w, Workspace tmp, const float *input, unsigned capacity,
-                  unsigned position, unsigned tokens, attention::Mask &mask, hipStream_t stream, bool emit_ids) {
+                  unsigned position, unsigned tokens, attention::Mask &mask, hipStream_t stream, bool emit_ids,
+                  bool keys_only) {
     mask = {};
     if (!tokens || tokens > 4096 || capacity > INT32_MAX || position > capacity ||
         tokens > capacity - position || !s.group || !s.top_tokens || s.top_tokens % s.group)
@@ -192,7 +193,7 @@ hipError_t select(Index s, State state, Weights w, Workspace tmp, const float *i
     const unsigned end = (position + tokens) / s.group;
     bool fused_query = false;
     hipError_t status = hipSuccess;
-    if (shared_projection() && !lds && tokens == 1 && end > limit) {
+    if (!keys_only && shared_projection() && !lds && tokens == 1 && end > limit) {
         const F32ProjectionTarget targets[2] = {
             {&w.key, tmp.key},
             {&w.query, tmp.query},
@@ -226,7 +227,7 @@ hipError_t select(Index s, State state, Weights w, Workspace tmp, const float *i
             if (status != hipSuccess)
                 return status;
         }
-        if (end <= limit)
+        if (keys_only || end <= limit)
             return hipSuccess;
         if (!fused_query) {
             status = lds ? project_lds<2048, 512>(w.query, input, tmp.query, tokens, stream)

@@ -129,7 +129,7 @@ int main(int argc, char **argv) try {
             draft.fill(prompt);
             std::cerr << "prompt=" << prompt.size() << " draft_fill_ms=" << ms(start) << '\n';
             unsigned row = prompt.size() - 1, count = 0, hit = 0, proposed = 0, rounds = 0, timed = 0;
-            double draft_ms = 0, verify_ms = 0;
+            double draft_ms = 0, verify_ms = 0, propose_ms = 0;
             auto consume = [&](uint32_t token) {
                 if (++count >= reference.size() || token != reference[count])
                     throw std::runtime_error("greedy mismatch at prediction " + std::to_string(count));
@@ -159,6 +159,7 @@ int main(int argc, char **argv) try {
                 hit += row + unsigned(limit < width && row + 1 == limit && input == tokens[limit]);
                 if (rounds++ >= 4) {
                     ++timed;
+                    propose_ms += std::chrono::duration<double, std::milli>(verify_start - t).count();
                     draft_ms += ms(t) - v;
                     verify_ms += v;
                 }
@@ -171,7 +172,9 @@ int main(int argc, char **argv) try {
                       << " matched=" << count << " timed_rounds=" << timed
                       << " cycle_ms_per_token=" << elapsed / count;
             if (timed)
-                std::cerr << " draft_ms=" << draft_ms / timed << " verify_ms=" << verify_ms / timed;
+                std::cerr << " draft_ms=" << draft_ms / timed << " propose_ms=" << propose_ms / timed
+                          << " catch_up_ms=" << (draft_ms - propose_ms) / timed
+                          << " verify_ms=" << verify_ms / timed;
             if (count > 4)
                 std::cerr << " decode_ms=" << decode_ms / (count - 4);
             std::cerr << '\n';

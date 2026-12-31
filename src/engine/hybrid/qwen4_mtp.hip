@@ -2,6 +2,7 @@
 #include "engine/hybrid/card.hpp"
 #include "kernels/embedding/embedding.hpp"
 #include "models/qwen4_moe/config.hpp"
+#include "kernels/gemm/verify.hpp"
 #include <hip/hip_runtime.h>
 
 namespace minfer::engine {
@@ -24,11 +25,28 @@ Qwen4Mtp::Qwen4Mtp(HybridRunner &target, const model::ResidentWeights &weights,
                             target.capacity_, target.batch) {
     if (&target.plan != &model::q4::execution_plan() || target.parallel() != 1)
         throw std::invalid_argument("MTP requires one Qwen4 sequence");
+    core::DeviceGuard guard;
     for (auto &card : draft.cards) {
+        const auto words = quant::draft_table_words(card->output_weight);
+        if (words && hybrid_detail::enabled("MINFER_MTP_SHORTLIST", true) &&
+            hybrid_detail::enabled("MINFER_MTP_Q8_HEAD", true)) {
+            core::check(hipSetDevice(card->rank), card->rank, "select draft head device");
+            unsigned *table = nullptr;
+            const auto status = hipMalloc(&table, words * sizeof(unsigned));
+            if (status == hipErrorOutOfMemory) {
+                (void)hipGetLastError(); // Fall back to the full draft vocabulary.
+            } else {
+                core::check(status, card->rank, "allocate draft sign table");
+                card->draft_table = table;
+                core::check(quant::build_draft_table(card->output_weight, table, card->stream),
+                            card->rank, "build draft sign table");
+            }
+        }
         const auto &b = card->blocks.at(model::q4::mtp);
         card->final_mixer = {b.fp("nextn.hc_head_norm"), b("nextn.hc_head_down"),
                              b("nextn.hc_head_up")};
     }
+    guard.restore();
 }
 
 void Qwen4Mtp::fill(std::span<const uint32_t> prompt) {
@@ -67,9 +85,8 @@ void HybridRunner::Card::draft_input(std::span<const uint32_t> tokens, const flo
     auto tmp = scratch;
     const auto &b = blocks.at(mtp);
     const auto eps = attention.rotation.epsilon;
-    auto *e = tmp.take(n * hidden);
-    auto *h = tmp.take(n * channels);
-    auto *eh = tmp.take(2 * n * channels);
+    auto *e = tmp.take(n * (hidden + channels));
+    auto *h = e + n * hidden;
     const auto status = tokens.empty()
         ? quant::embedding_device(token_table, token_dev, 1, path.input_buffer(), stream)
         : quant::embedding(token_table, tokens, tmp.take<uint32_t>(n), path.input_buffer(), stream);
@@ -82,9 +99,20 @@ void HybridRunner::Card::draft_input(std::span<const uint32_t> tokens, const flo
     if (n > unsigned(prefill))
         check(rms_norm({channels, 1, eps}, n - unsigned(prefill), source, b.fp("nextn.hnorm"),
                        h + unsigned(prefill) * channels, stream), rank, "draft hidden norm");
+    const auto &projection = b("nextn.eh_proj");
+    if (n <= 7 && hybrid_detail::enabled("MINFER_MTP_SHARED_EH", true)) {
+        auto work = tmp;
+        const auto result = quant::draft_eh(projection, e, work.activations(n * (hidden + channels)),
+                                            n, path.values(), stream);
+        if (result != hipErrorNotSupported) {
+            check(result, rank, "draft shared EH projection");
+            return;
+        }
+    }
+    auto *eh = tmp.take(2 * n * channels);
     concatenate<<<n * streams, 256, 0, stream>>>(e, h, eh);
     check(hipGetLastError(), rank, "draft concatenate");
-    Linear{rank, stream, n * streams}.apply(b("nextn.eh_proj"), eh, path.values(),
+    Linear{rank, stream, n * streams}.apply(projection, eh, path.values(),
                                           tmp.activations(2 * n * channels));
 }
 

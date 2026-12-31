@@ -85,9 +85,10 @@ size_t split_flash_workspace(const Options &options, const Cache &cache, unsigne
 
 // query is scratch for tokens * queries * width values. Only sigmoid_gate applies output gating.
 // Optional output_quant replaces the FP32 output tensor when supported.
+// cache_only writes K/V without reading a query or producing attention output.
 hipError_t append(Options options, Cache cache, Mask mask, unsigned position, unsigned tokens,
                   QueryLayout layout, Input input, Q8 query, float *output, hipStream_t stream,
                   quant::Activations output_quant = {},
                   const unsigned *position_device = nullptr,
-                  float *split_workspace = nullptr);
+                  float *split_workspace = nullptr, bool cache_only = false);
 } // namespace minfer::attention

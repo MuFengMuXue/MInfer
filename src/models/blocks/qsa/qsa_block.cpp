@@ -8,7 +8,7 @@ namespace {
 attention::Mask select_mask(Linear batch, Scratch &tmp, attention::Options options,
                             attention::Cache cache, QsaIndex index, unsigned position,
                             const float *input, const unsigned *position_device,
-                            qsa::Selection selection) {
+                            qsa::Selection selection, bool keys_only = false) {
     attention::Mask mask{};
     if (index.state.raw) {
         const auto &shape = index.shape;
@@ -26,12 +26,32 @@ attention::Mask select_mask(Linear batch, Scratch &tmp, attention::Options optio
             ? qsa::select_device(shape, index.state, index.weights, work, input, cache.capacity,
                                  position_device, selection, mask, batch.stream, emit_ids)
             : qsa::select(shape, index.state, index.weights, work, input, cache.capacity, position,
-                          batch.n, mask, batch.stream, emit_ids);
+                          batch.n, mask, batch.stream, emit_ids, keys_only);
         core::check(status, batch.rank, "QSA index");
     }
     return mask;
 }
 } // namespace
+
+void fill_qsa(Linear batch, Scratch tmp, attention::Options options, const GqaWeights &w,
+              attention::Cache cache, QsaIndex index, unsigned position, const float *input,
+              quant::Activations ready) {
+    const size_t kv = size_t(cache.heads.kv_heads) * cache.heads.width;
+    if (!w.key || !w.value || !kv || w.key->layout.rows != kv || w.value->layout.rows != kv)
+        throw std::invalid_argument("invalid draft KV projections");
+    select_mask(batch, tmp, options, cache, index, position, input, nullptr,
+                qsa::Selection::inactive, true);
+    auto x = tmp.activations(batch.n * w.key->layout.k);
+    auto *key = tmp.take(batch.n * kv);
+    auto *value = tmp.take(batch.n * kv);
+    batch.shared(input, ready, x, {{*w.key, key, "draft K"}, {*w.value, value, "draft V"}},
+                 {tmp.next, tmp.left});
+    const attention::Input projected{nullptr, key, value, w.query_norm, w.key_norm};
+    core::check(attention::append(options, cache, {}, position, batch.n,
+                                  attention::QueryLayout::sigmoid_gate, projected, {}, nullptr,
+                                  batch.stream, {}, nullptr, nullptr, true),
+                batch.rank, "draft KV append");
+}
 
 bool verify_qsa(Linear batch, Scratch tmp, attention::Options options, attention::QueryLayout layout,
                 const GqaWeights &w, attention::Cache cache, QsaIndex index, unsigned position,

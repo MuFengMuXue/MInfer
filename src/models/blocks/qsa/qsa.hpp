@@ -9,7 +9,7 @@ namespace minfer::qsa {
 // invalidates later slots logically. Completing a group always rewrites its pool.
 hipError_t select(Index index, State state, Weights weights, Workspace tmp, const float *input,
                   unsigned capacity, unsigned position, unsigned tokens, attention::Mask &mask,
-                  hipStream_t stream, bool emit_ids = false);
+                  hipStream_t stream, bool emit_ids = false, bool keys_only = false);
 
 // Graph cache key. Recompute from the committed position before each replay.
 // Only the grid and register budget are fixed, not the actual row length.

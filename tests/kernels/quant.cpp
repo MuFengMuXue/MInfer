@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 
@@ -124,6 +125,22 @@ template <Type T, unsigned Columns> void check_tile() {
 }
 
 void check_dispatch() {
+    const auto enabled = [](const char *name) {
+        const char *value = std::getenv(name);
+        return !value || std::string_view(value) != "0";
+    };
+    constexpr size_t bytes = 6144u * 4096 * 34 / 32;
+    const size_t iq4_bytes = enabled("MINFER_IQ4_FFN_SCALAR") ? bytes : 0;
+    const size_t q8_bytes = enabled("MINFER_Q8_FFN_SCALAR") ? bytes : 0;
+    for (unsigned k : {4096u, 6144u}) {
+        const unsigned rows = k == 4096 ? 6144 : 4096;
+        const Binding iq4{layout(Type::iq4, k, rows, RowPolicy::automatic)};
+        const Binding q8{layout(Type::q8, k, rows, RowPolicy::automatic)};
+        if (scalar_ffn_workspace(iq4, 511) || scalar_ffn_workspace(iq4, 512) != iq4_bytes ||
+            scalar_ffn_workspace(q8, 32) != q8_bytes ||
+            scalar_ffn_workspace({layout(Type::iq4, k, 2048, RowPolicy::automatic)}, 4096))
+            throw std::runtime_error("scalar FFN workspace mismatch");
+    }
     auto expect = [](Type type, unsigned rows, unsigned k, unsigned stride, unsigned limit) {
         const auto l = layout(type, k, rows, RowPolicy::automatic);
         if (l.payload_stride != stride || narrow_columns(l, limit) != 2 ||

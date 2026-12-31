@@ -266,18 +266,24 @@ void launch_repacked(const Binding &w, const Activations &x, float *out, float *
         row, x.values, x.scales, out, peer, tokens, {}, nullptr, 0, 0);
 }
 
-bool ffn_scalar_enabled() {
-    static const bool enabled = [] {
+bool scalar_ffn_shape(const Binding &w, unsigned max_tokens) {
+    static const bool q8 = [] {
         const char *e = std::getenv("MINFER_Q8_FFN_SCALAR");
         return !e || std::string_view(e) != "0";
     }();
-    return enabled;
-}
-
-bool scalar_q8_ffn_shape(const Binding &w) {
+    static const bool iq4 = [] {
+        const char *e = std::getenv("MINFER_IQ4_FFN_SCALAR");
+        return !e || std::string_view(e) != "0";
+    }();
     const auto &l = w.layout;
-    if (!ffn_scalar_enabled() || l.type != Type::q8 || l.scale != Scale::fp16 ||
-        l.scale_stride != l.k / 16 || l.payload_bytes != l.k ||
+    // IQ4_NL has to amortize both the codebook expansion and the transpose.
+    if (l.type == Type::iq4) {
+        if (!iq4 || max_tokens < 512 || l.lut != Codebook::iq4nl || l.payload_bytes != l.k / 2)
+            return false;
+    } else if (l.type != Type::q8 || !q8 || l.payload_bytes != l.k) {
+        return false;
+    }
+    if (l.scale != Scale::fp16 || l.scale_stride != l.k / 16 ||
         l.payload_stride < l.payload_bytes || l.payload_stride % 16 ||
         !l.k || l.k > UINT32_MAX || !l.rows || l.rows > INT32_MAX ||
         l.k % 256 || l.rows % 2048)
@@ -285,7 +291,7 @@ bool scalar_q8_ffn_shape(const Binding &w) {
     return (l.rows == 6144 && l.k == 4096) || (l.rows == 4096 && l.k == 6144);
 }
 
-hipError_t launch_scalar_q8(const Binding &w, Activations x, float *out, unsigned tokens,
+hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsigned tokens,
                             hipStream_t stream, std::span<char> workspace,
                             uint16_t *peer = nullptr) {
     const auto &l = w.layout;
@@ -299,8 +305,12 @@ hipError_t launch_scalar_q8(const Binding &w, Activations x, float *out, unsigne
     auto *scales = reinterpret_cast<uint16_t *>(payload + size_t(rows) * l.k);
     const repacked::WRow src{w.payload, reinterpret_cast<const uint16_t *>(w.scales),
                              rows, blocks, size_t(l.payload_stride)};
-    repacked::transpose_q8<<<dim3(blocks / 8, rows / 16), dim3(16, 16), 0, stream>>>(
-        src, reinterpret_cast<uint4 *>(payload), scales);
+    if (l.type == Type::iq4)
+        repacked::transpose_q8<Type::iq4><<<dim3(blocks / 16, rows / 16), dim3(16, 16), 0, stream>>>(
+            src, reinterpret_cast<uint4 *>(payload), scales);
+    else
+        repacked::transpose_q8<Type::q8><<<dim3(blocks / 8, rows / 16), dim3(16, 16), 0, stream>>>(
+            src, reinterpret_cast<uint4 *>(payload), scales);
     if (const auto error = hipGetLastError(); error != hipSuccess)
         return error;
     const repacked::WRow packed{payload, scales, rows, blocks, 0};
@@ -325,8 +335,8 @@ __global__ void swiglu_quantize_repacked(const float *gate, const float *up, Act
 }
 } // namespace
 
-size_t scalar_q8_ffn_workspace(const Binding &w) {
-    if (!scalar_q8_ffn_shape(w))
+size_t scalar_ffn_workspace(const Binding &w, unsigned max_tokens) {
+    if (!scalar_ffn_shape(w, max_tokens))
         return 0;
     return size_t(w.layout.rows) * w.layout.k * 34 / 32;
 }
@@ -466,13 +476,13 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
     // On gfx906 only large, full tiles amortize the temporary weight transpose.
     // Restrict the path to measured local and BF16 peer shapes.
     const auto &l = w.layout;
-    const auto scalar_bytes = scalar_q8_ffn_workspace(w);
+    const auto scalar_bytes = scalar_ffn_workspace(w, tokens);
     if (scalar_bytes && l.rows == 4096 && l.k == 6144 && tokens >= 32 && tokens <= 4096 &&
         tokens % 32 == 0 && (!peer || peer_bf16) && workspace.size() >= scalar_bytes &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
         reinterpret_cast<uintptr_t>(x.scales) % 8 == 0)
-        return launch_scalar_q8(w, x, out, tokens, stream, workspace,
+        return launch_scalar_ffn(w, x, out, tokens, stream, workspace,
                                 peer_bf16 ? reinterpret_cast<uint16_t *>(peer) : nullptr);
     const bool local = !peer && (l.rows == 4096 || l.rows == 6144);
     const bool mirror = peer && peer_bf16 && l.rows == 2048;
@@ -491,7 +501,7 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
         auto *scales = reinterpret_cast<uint16_t *>(payload + l.rows * l.k);
         const repacked::WRow src{w.payload, reinterpret_cast<const uint16_t *>(w.scales),
                                   rows, blocks, size_t(l.payload_stride)};
-        repacked::transpose_q8<<<dim3(blocks / 8, rows / 16), dim3(16, 16), 0, stream>>>(
+        repacked::transpose_q8<Type::q8><<<dim3(blocks / 8, rows / 16), dim3(16, 16), 0, stream>>>(
             src, reinterpret_cast<uint4 *>(payload), scales);
         if (const auto error = hipGetLastError(); error != hipSuccess)
             return error;
@@ -662,8 +672,8 @@ hipError_t dense_swiglu_repacked(const Binding &gate, const Binding &up, Activat
         reinterpret_cast<uintptr_t>(hidden.values) % alignof(uint4) ||
         reinterpret_cast<uintptr_t>(hidden.scales) % alignof(float))
         return hipErrorNotSupported;
-    const auto scalar_bytes = scalar_q8_ffn_workspace(gate);
-    if (gate_out && up_out && scalar_bytes && scalar_bytes == scalar_q8_ffn_workspace(up) &&
+    const auto scalar_bytes = scalar_ffn_workspace(gate, tokens);
+    if (gate_out && up_out && scalar_bytes && scalar_bytes == scalar_ffn_workspace(up, tokens) &&
         a.rows == 6144 && a.k == 4096 && tokens >= 32 && tokens <= 4096 && tokens % 32 == 0 &&
         workspace.size() >= scalar_bytes &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
@@ -671,10 +681,10 @@ hipError_t dense_swiglu_repacked(const Binding &gate, const Binding &up, Activat
         reinterpret_cast<uintptr_t>(input.scales) % 8 == 0 &&
         reinterpret_cast<uintptr_t>(gate_out) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(up_out) % 16 == 0) {
-        auto status = launch_scalar_q8(gate, input, gate_out, tokens, stream, workspace);
+        auto status = launch_scalar_ffn(gate, input, gate_out, tokens, stream, workspace);
         if (status != hipSuccess)
             return status;
-        status = launch_scalar_q8(up, input, up_out, tokens, stream, workspace);
+        status = launch_scalar_ffn(up, input, up_out, tokens, stream, workspace);
         if (status != hipSuccess)
             return status;
         swiglu_quantize_repacked<<<dim3(unsigned(a.rows) / 128, tokens), 128, 0, stream>>>(

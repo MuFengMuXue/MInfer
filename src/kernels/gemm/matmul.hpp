@@ -31,9 +31,9 @@ hipError_t project_repacked(const Binding &weights, const float *input, Activati
 hipError_t matmul_repacked(const Binding &weights, Activations x, float *output, unsigned tokens,
                            hipStream_t stream, float *peer = nullptr, bool peer_bf16 = false,
                            std::span<char> workspace = {});
-// Temporary transposed-weight workspace byte count for the Q8 scalar path.
-// Returns zero when the shape or the MINFER_Q8_FFN_SCALAR switch is disabled.
-size_t scalar_q8_ffn_workspace(const Binding &weights);
+// Bytes for one transposed int8 weight matrix, shared across dense FFN launches.
+// Pass batch capacity at allocation and the actual token count at dispatch.
+size_t scalar_ffn_workspace(const Binding &weights, unsigned max_tokens);
 // Residual Down projection with fused SiLU + grouped quantization epilogue.
 hipError_t matmul_repacked_mixer(const Binding &weights, Activations x, Activations low_out,
                                  float *injection, unsigned low_width, unsigned groups,

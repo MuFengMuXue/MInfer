@@ -85,10 +85,10 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
         if (step.spec.ffn != model::FeedForward::dense)
             continue;
         for (const auto *w : {&step.dense.gate, &step.dense.up, &step.dense.down})
-            scalar_bytes = std::max(scalar_bytes, quant::scalar_q8_ffn_workspace(*w));
+            scalar_bytes = std::max(scalar_bytes, quant::scalar_ffn_workspace(*w, tokens));
     }
     if (scalar_bytes) {
-        check(hipMalloc(&scalar_workspace, scalar_bytes), rank, "allocate Q8 FFN workspace");
+        check(hipMalloc(&scalar_workspace, scalar_bytes), rank, "allocate scalar FFN workspace");
         scalar_workspace_bytes = scalar_bytes;
         allocated += scalar_bytes;
     }

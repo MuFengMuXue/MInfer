@@ -30,6 +30,10 @@ cmake --build build
 
 `MINFER_GDN_SCAN_ASM=0` 优先级更高，会禁用两种 GDN Scan 汇编路径。当分块长度不能被 8 整除时，仍使用 HIP。
 
+### IQ4_NL 稠密 FFN
+
+Qwen3.5-9B TP2 默认对 512～4096 且长度为 32 倍数的预填充块启用 scalar FFN。每卡复用 25.5 MiB 临时显存，权重在转置时按码表展开，解码布局不变。启动前设置 `MINFER_IQ4_FFN_SCALAR=0` 可关闭，Q8 由 `MINFER_Q8_FFN_SCALAR` 独立控制。
+
 ## 测试数据
 
 测试环境：双 AMD Instinct MI50（16 GiB，gfx906）150W、ROCm 7.14、TP2 P2P、内存 32G

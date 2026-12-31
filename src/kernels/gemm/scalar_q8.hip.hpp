@@ -6,6 +6,7 @@
 namespace minfer::quant::repacked {
 // Transpose 16-byte pieces for coalesced lane-per-row reads. Keep the resident
 // row layout intact for decode and reuse this temporary space on the same stream.
+template <Type T>
 __global__ void transpose_q8(WRow w, uint4 *payload, uint16_t *scales) {
     __shared__ uint4 q[16][17];
     __shared__ uint16_t d[16][18];
@@ -18,7 +19,16 @@ __global__ void transpose_q8(WRow w, uint4 *payload, uint16_t *scales) {
     if (piece < w.blocks)
         d[y][x] = w.scales[(row + y) * w.blocks + piece + x];
     __syncthreads();
-    payload[group * w.blocks * 2 + (piece + y) * 64 + local + x] = q[x][y];
+    if constexpr (T == Type::iq4) {
+        // Expand one complete IQ4_NL block after the transpose. The two
+        // int8 halves share the original FP16 scale, with no requantization.
+        const auto v = QuantTraits<T>::unpack(__builtin_bit_cast(Nibbles, q[x][y]));
+        const unsigned i = group * w.blocks * 2 + (piece + y) * 128 + local + x;
+        payload[i] = make_uint4(v.words[0], v.words[1], v.words[2], v.words[3]);
+        payload[i + 64] = make_uint4(v.words[4], v.words[5], v.words[6], v.words[7]);
+    } else {
+        payload[group * w.blocks * 2 + (piece + y) * 64 + local + x] = q[x][y];
+    }
     if (piece < w.blocks)
         scales[group * w.blocks + (piece + y) * 64 + local + x] = d[x][y];
 }

@@ -31,6 +31,10 @@ Set `MINFER_GDN_SCAN_FMA=1` before launch to enable serial FMA for eligible Qwen
 
 `MINFER_GDN_SCAN_ASM=0` takes precedence and disables both GDN Scan assembly paths. Chunks whose token counts are not multiples of eight still use HIP.
 
+### IQ4_NL dense FFN
+
+Qwen3.5-9B TP2 enables scalar FFN by default for prefill chunks of 512–4096 tokens divisible by 32. Each GPU reuses 25.5 MiB of scratch space to expand weights during transposition. The decode layout stays unchanged. Set `MINFER_IQ4_FFN_SCALAR=0` before launch to disable this path. Q8 uses a separate `MINFER_Q8_FFN_SCALAR` switch.
+
 ## Benchmarks
 
 Test environment: dual AMD Instinct MI50 (16 GiB, gfx906, 150 W), ROCm 7.14, TP2 P2P, 32 GiB system RAM.

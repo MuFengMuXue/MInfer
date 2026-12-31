@@ -357,6 +357,9 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
         else if (cache.capacity >= 512)
             flash<8, Gated, MaxWidth, Window><<<grid, 512, 0, stream>>>(
                 cache, mask, query, in.query, position, position_device, output, options.unit_score);
+        else if (Gated && !Window && s.width == 256 && tokens > 1)
+            flash<1, true, 256, false, true><<<grid, 64, 0, stream>>>(
+                cache, mask, query, in.query, position, position_device, output, options.unit_score);
         else
             flash<1, Gated, MaxWidth, Window><<<grid, 64, 0, stream>>>(
                 cache, mask, query, in.query, position, position_device, output, options.unit_score);

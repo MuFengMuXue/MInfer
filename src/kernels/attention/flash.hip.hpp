@@ -18,7 +18,8 @@ __device__ float dot(Q8 query, size_t q, Q8 key, size_t k, unsigned blocks) {
 // Waves process disjoint tiles of the same head. Only their online softmax
 // states cross wave boundaries, so no context-sized score buffer is needed.
 // The running maximum rescales both the denominator and the weighted values.
-template <unsigned Waves, bool Gated, unsigned MaxWidth = 256, bool Window = false>
+template <unsigned Waves, bool Gated, unsigned MaxWidth = 256, bool Window = false,
+          bool Packed = false>
 __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigned position,
                       const unsigned *position_device, float *output, bool unit_score) {
     const auto &s = cache.heads;
@@ -29,7 +30,8 @@ __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigne
     const unsigned end = pos0 + t + 1;
     const unsigned complete = mask.flags ? end / mask.group : 0;
     const size_t row = size_t(t) * s.queries + h;
-    const unsigned blocks = s.width / 32;
+    static_assert(!Packed || (Waves == 1 && MaxWidth == 256 && !Window));
+    const unsigned blocks = Packed ? 8 : s.width / 32;
     __shared__ float partial[Waves][MaxWidth];
     __shared__ float maxima[Waves], sums[Waves];
     float accum[parts] = {};
@@ -63,19 +65,40 @@ __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigne
         for (unsigned j = 0; j < parts; ++j)
             accum[j] *= rescale;
         const unsigned limit = min(64u, end - unsigned(start));
-        for (unsigned j = 0; j < limit; ++j) {
-            const float w = __shfl(weight, j, 64);
-            if (w == 0)
-                continue;
-            const unsigned pos = unsigned(start) + j;
-            const unsigned value_row = Window ? pos % cache.rows : pos;
-            const size_t base = (size_t(value_row) * s.kv_heads + kv) * s.width;
+        if constexpr (Packed) {
+            // Four adjacent channels share a value scale. Issue the loads for
+            // several positions together, retaining the causal accumulation order.
+            for (unsigned base = 0; base < limit; base += 8) {
 #pragma unroll
-            for (unsigned part = 0; part < parts; ++part) {
-                const unsigned i = part * 64 + lane;
-                if (i < s.width) {
-                    const float scale = quant::fp16(cache.value.scales[(base + i) / 32]);
-                    accum[part] += w * (scale * cache.value.data[base + i]);
+                for (unsigned k = 0; k < 8; ++k) {
+                    const unsigned j = base + k;
+                    const float w = __shfl(weight, j, 64);
+                    if (j >= limit || w == 0)
+                        continue;
+                    const size_t v = (start + j) * s.kv_heads + kv;
+                    const auto data = reinterpret_cast<const char4 *>(cache.value.data)[v * 64 + lane];
+                    const float scale = quant::fp16(cache.value.scales[v * 8 + lane / 8]);
+                    accum[0] += w * (scale * data.x);
+                    accum[1] += w * (scale * data.y);
+                    accum[2] += w * (scale * data.z);
+                    accum[3] += w * (scale * data.w);
+                }
+            }
+        } else {
+            for (unsigned j = 0; j < limit; ++j) {
+                const float w = __shfl(weight, j, 64);
+                if (w == 0)
+                    continue;
+                const unsigned pos = unsigned(start) + j;
+                const unsigned value_row = Window ? pos % cache.rows : pos;
+                const size_t base = (size_t(value_row) * s.kv_heads + kv) * s.width;
+#pragma unroll
+                for (unsigned part = 0; part < parts; ++part) {
+                    const unsigned i = part * 64 + lane;
+                    if (i < s.width) {
+                        const float scale = quant::fp16(cache.value.scales[(base + i) / 32]);
+                        accum[part] += w * (scale * cache.value.data[base + i]);
+                    }
                 }
             }
         }
@@ -110,7 +133,7 @@ __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigne
     }
 #pragma unroll
     for (unsigned part = 0; part < parts; ++part) {
-        const unsigned i = part * 64 + lane;
+        const unsigned i = Packed ? lane * 4 + part : part * 64 + lane;
         if (i < s.width) {
             output[row * s.width + i] =
                 apply_gate<Gated>(denom ? accum[part] / denom : 0.f, qg, row, s.width, i);

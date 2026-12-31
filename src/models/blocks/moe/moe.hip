@@ -113,8 +113,15 @@ hipError_t verify(const Weights &w, VerifyWorkspace tmp, const float *input,
     };
     if (!valid_router(w.router) || !valid_router(w.shared_gate))
         return hipErrorNotSupported;
-    verify_router_shared<<<dim3(65, tokens), 512, 0, stream>>>(
-        w.router, w.shared_gate, s.gate, s.up, input, ready, tmp.logits, tmp.shared_logits, tmp.shared);
+    auto launch = [&]<unsigned Tile>() {
+        verify_router_shared<Tile><<<dim3(513, (tokens + Tile - 1) / Tile), 64, 0, stream>>>(
+            w.router, w.shared_gate, s.gate, s.up, input, ready, tmp.logits, tmp.shared_logits,
+            tmp.shared, tokens);
+    };
+    if (tokens == 2)
+        launch.template operator()<2>();
+    else
+        launch.template operator()<4>();
     auto status = hipGetLastError();
     if (status != hipSuccess)
         return status;

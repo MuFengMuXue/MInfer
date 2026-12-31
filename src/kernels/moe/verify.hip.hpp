@@ -27,38 +27,73 @@ __global__ __launch_bounds__(512) void verify_routes(
     }
 }
 
-// The shared expert does not depend on routing. Run its Q8 rows alongside
-// both FP32 projections and preserve the decode FMA chain in each lane.
-__global__ __launch_bounds__(512) void verify_router_shared(
+// One wave per output row and token tile. All tokens in the tile use the
+// same weights. Keep the FP32 router's lane order and the shared expert's
+// eight independent FMA chains identical to single-token decode.
+template<unsigned Tile>
+__global__ __launch_bounds__(64) void verify_router_shared(
     quant::Binding router, quant::Binding gate, quant::Binding sg, quant::Binding su,
-    const float *input, quant::Activations x, float *logits, float *shared_logits, float *shared) {
+    const float *input, quant::Activations x, float *logits, float *shared_logits, float *shared,
+    unsigned tokens) {
     constexpr unsigned rows = 256, blocks = 64;
-    const unsigned task = blockIdx.y;
-    if (blockIdx.x < 32) {
-        __shared__ quant::DecodeGateUpSmallShared sm;
-        quant::decode_gate_up_dense_fp32_rows<quant::Type::q8>(
-            sm, sg.payload, sg.layout.payload_stride, reinterpret_cast<const uint16_t *>(sg.scales),
-            su.payload, su.layout.payload_stride, reinterpret_cast<const uint16_t *>(su.scales),
-            {x.values + task * 2048, x.scales + task * blocks}, shared + task * rows, rows,
-            blockIdx.x * 8, false, 0, 0);
+    const unsigned first = blockIdx.y * Tile, lane = threadIdx.x;
+    if (blockIdx.x >= rows) {
+        const unsigned row = blockIdx.x - rows;
+        const auto *w = reinterpret_cast<const float *>(row < rows
+            ? router.payload + row * router.layout.payload_stride : gate.payload);
+        float sums[Tile]{};
+#pragma unroll 4
+        for (unsigned i = lane; i < 2048; i += 64) {
+            const float weight = w[i];
+#pragma unroll
+            for (unsigned j = 0; j < Tile; ++j) {
+                const unsigned t = min(first + j, tokens - 1);
+                sums[j] = __fmaf_rn(input[t * 2048 + i], weight, sums[j]);
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < Tile; ++j) {
+            const float sum = wave_sum(sums[j]);
+            if (!lane && first + j < tokens) {
+                if (row < rows)
+                    logits[(first + j) * rows + row] = sum;
+                else
+                    shared_logits[first + j] = sum;
+            }
+        }
         return;
     }
-    const unsigned row = (blockIdx.x - 32) * 8 + threadIdx.x / 64;
-    if (row > 256)
-        return;
-    const auto *w = reinterpret_cast<const float *>(row < 256
-        ? router.payload + row * router.layout.payload_stride : gate.payload);
-    const unsigned lane = threadIdx.x % 64;
-    float sum = 0;
+    const unsigned row = blockIdx.x;
+    const auto g = reinterpret_cast<const quant::Int8Block *>(sg.payload + row * sg.layout.payload_stride)[lane];
+    const auto u = reinterpret_cast<const quant::Int8Block *>(su.payload + row * su.layout.payload_stride)[lane];
+    const float gs = quant::fp16(reinterpret_cast<const uint16_t *>(sg.scales)[row * blocks + lane]);
+    const float us = quant::fp16(reinterpret_cast<const uint16_t *>(su.scales)[row * blocks + lane]);
+    __shared__ float4 terms[Tile][blocks + 8];
 #pragma unroll
-    for (unsigned i = lane; i < 2048; i += 64)
-        sum = __fmaf_rn(input[task * 2048 + i], w[i], sum);
-    sum = wave_sum(sum);
-    if (!lane) {
-        if (row < 256)
-            logits[task * 256 + row] = sum;
-        else
-            shared_logits[task] = sum;
+    for (unsigned j = 0; j < Tile; ++j) {
+        const unsigned i = min(first + j, tokens - 1) * blocks + lane;
+        const auto v = reinterpret_cast<const quant::Int8Block *>(x.values)[i];
+        terms[j][lane] = make_float4(float(quant::dot32(g, v)), float(quant::dot32(u, v)),
+                                     gs * x.scales[i], us * x.scales[i]);
+    }
+    __syncthreads();
+    const unsigned j = lane / 8, chain = lane % 8;
+    if (j < Tile && first + j < tokens) {
+        float gate_sum = 0, up_sum = 0;
+#pragma unroll
+        for (unsigned b = 0; b < 8; ++b) {
+            const auto term = terms[j][chain + 8 * b];
+            gate_sum = __fmaf_rn(term.x, term.z, gate_sum);
+            up_sum = __fmaf_rn(term.y, term.w, up_sum);
+        }
+#pragma unroll
+        for (int offset = 4; offset; offset /= 2) {
+            gate_sum += __shfl_down(gate_sum, offset, 8);
+            up_sum += __shfl_down(up_sum, offset, 8);
+        }
+        if (!chain)
+            shared[(first + j) * rows + row] =
+                quant::swiglu_policy_value(gate_sum, up_sum, false, 0, 0);
     }
 }
 

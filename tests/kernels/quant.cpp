@@ -428,6 +428,49 @@ void check_draft_eh(Type type) {
     }
 }
 
+// Compare the short-context vectorized value loads with the one-row path.
+// Cross wave boundaries and the eight-position unroll with a partial tail.
+void check_short_flash() {
+    constexpr unsigned capacity = 511, dim = 256, heads = 8, width = heads * dim;
+    const attention::Options options{{64, 1000000.f, 1e-6f}};
+    Buffer<float> norm(dim), q(2 * capacity * width), kv(2 * capacity * dim);
+    norm.upload(std::vector<float>(dim, 1.f));
+    unsigned seed = 37;
+    auto init = [&](auto &buf, unsigned size) {
+        std::vector<float> values(size);
+        for (auto &v : values) {
+            seed = seed * 1664525u + 1013904223u;
+            v = (int(seed >> 16) - 32768) * 0.00003f;
+        }
+        buf.upload(values);
+    };
+    init(q, 2 * capacity * width);
+    init(kv, 2 * capacity * dim);
+    Buffer<int8_t> data(2 * capacity * dim), queries(8 * width);
+    Buffer<uint16_t> scales(2 * capacity * dim / 32), qs(8 * width / 32);
+    const attention::Cache cache{capacity, capacity, {heads, 1, dim},
+        {data.ptr, scales.ptr}, {data.ptr + capacity * dim, scales.ptr + capacity * dim / 32}};
+    Buffer<float> output(8 * width);
+    auto append = [&](unsigned pos, unsigned n, float *dst) {
+        attention::Input input{q.ptr + 2 * pos * width, kv.ptr + pos * dim,
+                               kv.ptr + (capacity + pos) * dim, norm.ptr, norm.ptr};
+        check(attention::append(options, cache, {}, pos, n, attention::QueryLayout::sigmoid_gate,
+                                input, {queries.ptr, qs.ptr}, dst, nullptr));
+    };
+    for (unsigned pos = 0; pos < capacity;) {
+        const unsigned n = std::min(8u, capacity - pos);
+        for (unsigned t = 0; t < n; ++t)
+            append(pos + t, 1, output.ptr + t * width);
+        const auto expected = output.read(n * width);
+        check(hipMemset(output.ptr, 0xff, n * width * sizeof(float)));
+        append(pos, n, output.ptr);
+        const auto actual = output.read(n * width);
+        if (std::memcmp(expected.data(), actual.data(), n * width * sizeof(float)))
+            throw std::runtime_error("short Flash differs at position " + std::to_string(pos));
+        pos += n;
+    }
+}
+
 void check_draft_kv() {
     constexpr unsigned capacity = 2304, width = 2048, kv = 256, size = capacity * kv;
     Sample projection(Type::q8, 4096, width, 7, RowPolicy::automatic);
@@ -621,6 +664,10 @@ int main(int argc, char **argv) {
                 for (unsigned n = 2; n <= 8; ++n)
                     for (bool inject : {false, true})
                         check_verify_hc(type, n, inject);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-flash") {
+            check_short_flash();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-draft") {

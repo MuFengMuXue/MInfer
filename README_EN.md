@@ -25,6 +25,12 @@ cmake --build build
 
 *Note: if the model has a PLE vocabulary, pass it with `--ple "path/to/ple"`.*
 
+### Qwen3.8-27B text inference
+
+Pass `qwen38_27b_iq4_nl.gguf` directly. The loader selects the 64-layer trunk from the `qwen35` metadata and validates the optional MTP layer without uploading it. This path supports text input only.
+
+The stacked F16 GDN beta/alpha projection uses `v_dot2_f32_f16` on gfx906 by default. It rounds activations to FP16 and uses FP32 accumulation and output. Rounding can affect generation. Set `MINFER_GDN_FP16_DOT2=0` before launch to keep FP32 inputs and use the generic projection.
+
 ### Optional GDN serial FMA
 
 Set `MINFER_GDN_SCAN_FMA=1` before launch to enable serial FMA for eligible Qwen4 TP2 prefill chunks on gfx906. This changes the FP32 accumulation order and may change expert selection and generated tokens. Leave it unset or set it to `0` for the default reduction order.
@@ -33,7 +39,7 @@ Set `MINFER_GDN_SCAN_FMA=1` before launch to enable serial FMA for eligible Qwen
 
 ### IQ4_NL dense FFN
 
-Qwen3.5-9B TP2 enables scalar FFN by default for prefill chunks of 512–4096 tokens divisible by 32. Each GPU reuses 25.5 MiB of scratch space to expand weights during transposition. The decode layout stays unchanged. Set `MINFER_IQ4_FFN_SCALAR=0` before launch to disable this path. Q8 uses a separate `MINFER_Q8_FFN_SCALAR` switch.
+Qwen3.5-9B and Qwen3.8-27B use the SGPR FFN by default for TP2 IQ4_NL prefill chunks of 512–4096 tokens divisible by 32. Each GPU reuses 25.5 MiB and 45.16 MiB of scratch space, respectively, to expand weights during transposition. The decode layout stays unchanged. Set `MINFER_IQ4_FFN_SCALAR=0` to disable this path. Q8 uses a separate `MINFER_Q8_FFN_SCALAR` switch and also starts at 512 tokens on 27B.
 
 ## Benchmarks
 

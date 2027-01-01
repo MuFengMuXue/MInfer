@@ -18,6 +18,7 @@ constexpr Definition models[] = {
     {gemma4::architecture, gemma4::chat, gemma4::configure},
     {q4::architecture, q4::chat, q4::configure},
     {q35::architecture, q35::chat, q35::configure},
+    {q35::architecture_27b, q35::chat, q35::configure_27b},
 };
 
 const Definition *find_definition(std::string_view name) {
@@ -41,6 +42,8 @@ const Architecture &architecture(const Metadata &meta) {
     const auto it = meta.strings.find("general.architecture");
     if (it == meta.strings.end() || it->second.empty())
         throw std::runtime_error("missing general.architecture");
+    if (it->second == "qwen35" && meta.number("qwen35.embedding_length") == q35::architecture_27b.hidden)
+        return q35::architecture_27b;
     if (const auto *model = find_definition(it->second))
         return model->arch;
     throw std::runtime_error("unsupported GGUF architecture: " + it->second);

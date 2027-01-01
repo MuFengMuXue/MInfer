@@ -38,6 +38,8 @@ struct Architecture {
     std::vector<RowStack> (*row_stacks)(){};
     std::vector<RowView> (*row_views)(unsigned rank){};
     uint32_t additional_eos = UINT32_MAX;
+    // Validate these checkpoint tensors without budgeting or uploading them.
+    std::vector<Weight> (*unused_weights)(const Metadata &){};
 };
 
 const Architecture &architecture(const Metadata &meta);

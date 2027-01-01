@@ -33,6 +33,41 @@ __global__ void multiply(const char *data, size_t stride, unsigned width, const 
         output[size_t(blockIdx.y) * gridDim.x + blockIdx.x] = sum;
 }
 
+// Qwen3.8-27B TP2 stacks 24 beta and 24 alpha rows. Keep one wave
+// per row for decode. In prefill, reuse each rounded activation across rows.
+template <unsigned Rows>
+__global__ void gdn_dot2(const char *data, size_t stride, const float *input, float *output) {
+    using Pair = _Float16 __attribute__((ext_vector_type(2)));
+    using Floats = float __attribute__((ext_vector_type(2)));
+    constexpr unsigned width = 5120;
+    const unsigned row = blockIdx.x * Rows;
+    const auto *x = reinterpret_cast<const Floats *>(input + blockIdx.y * width);
+    float sums[Rows]{};
+    #pragma unroll 4
+    for (unsigned i = threadIdx.x; i < width / 2; i += 64) {
+        const Pair v = __builtin_convertvector(x[i], Pair);
+        #pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            const auto *w = reinterpret_cast<const Pair *>(data + (row + r) * stride);
+            sums[r] = __builtin_amdgcn_fdot2(w[i], v, sums[r], false);
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        const float sum = wave_sum(sums[r]);
+        if (!threadIdx.x)
+            output[blockIdx.y * 48 + row + r] = sum;
+    }
+}
+
+bool gdn_dot2_enabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MINFER_GDN_FP16_DOT2");
+        return !e || std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
 enum class PrefillF32 { standard, wave, invalid };
 
 PrefillF32 prefill_f32() {
@@ -181,6 +216,15 @@ hipError_t project(const quant::Binding &matrix, const float *input, float *outp
     case Type::bf16:
         return launch.template operator()<Type::bf16>();
     case Type::f16:
+        if (l.k == 5120 && l.rows == 48 && l.payload_stride % 4 == 0 &&
+            reinterpret_cast<uintptr_t>(matrix.payload) % 4 == 0 &&
+            reinterpret_cast<uintptr_t>(input) % 8 == 0 && gdn_dot2_enabled()) {
+            if (tokens >= 32)
+                gdn_dot2<4><<<dim3(12, tokens), 64, 0, stream>>>(matrix.payload, l.payload_stride, input, output);
+            else
+                gdn_dot2<1><<<dim3(48, tokens), 64, 0, stream>>>(matrix.payload, l.payload_stride, input, output);
+            return hipGetLastError();
+        }
         return launch.template operator()<Type::f16>();
     case Type::f32:
         if (mode == Projection::blocked && tokens == 1)

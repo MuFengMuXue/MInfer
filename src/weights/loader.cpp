@@ -1,5 +1,6 @@
 #include "weights/gguf.hpp"
 #include "comm/pair.hpp"
+#include "kernels/gemm/matmul.hpp"
 #include "weights/loader.hpp"
 
 #include <algorithm>
@@ -89,7 +90,10 @@ Budget budget(const Architecture &arch, std::span<const Weight> weights, const P
         throw std::invalid_argument("context 1..1048576, batch 1..4096 required");
     if (o.parallel < 1 || o.parallel > 4)
         throw std::invalid_argument("parallel must be in 1..4");
+    const uint64_t logical = std::min<uint64_t>(o.context, o.batch);
+    const uint64_t rows = std::max<uint64_t>(logical, o.parallel);
     Budget b;
+    size_t scalar_bytes = 0;
     for (const auto &w : weights) {
         validate_slice(w);
         if (w.split.placement == Placement::host) {
@@ -97,13 +101,17 @@ Budget budget(const Architecture &arch, std::span<const Weight> weights, const P
             continue;
         }
         for (unsigned rank : {0u, 1u}) {
-            const auto bytes = w.local_layout(rank, o.row_policy).allocation_bytes;
+            const auto layout = w.local_layout(rank, o.row_policy);
+            const auto bytes = layout.allocation_bytes;
+            // Card::allocate reuses one transposed FFN matrix across all layers.
+            const auto &name = w.source.name;
+            if (name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") ||
+                name.ends_with(".ffn_down.weight"))
+                scalar_bytes = std::max(scalar_bytes, quant::scalar_ffn_workspace({layout}, unsigned(rows)));
             b.weights[rank] += bytes;
             b.padding[rank] += bytes - w.local_bytes(rank);
         }
     }
-    const uint64_t logical = std::min<uint64_t>(o.context, o.batch);
-    const uint64_t rows = std::max<uint64_t>(logical, o.parallel);
     const auto memory = arch.memory(unsigned(o.context), unsigned(o.batch), unsigned(rows));
     const auto exchange = rows * arch.hidden * sizeof(float);
     // Session state is per physical slot; execution scratch/exchange is shared.
@@ -112,7 +120,7 @@ Budget budget(const Architecture &arch, std::span<const Weight> weights, const P
     b.index = memory.index_persistent * o.parallel +
               (memory.index - memory.index_persistent);
     const unsigned slots = core::prefill_exchange() == core::PrefillExchange::sync ? 1 : 2;
-    b.workspace = memory.workspace + 2 * slots * exchange;
+    b.workspace = memory.workspace + scalar_bytes + 2 * slots * exchange;
     b.upload = 8ULL << 20;
     uint64_t pinned_run = o.host_link ? 2 * slots * exchange : 0;
     if (core::decode_enabled()) {

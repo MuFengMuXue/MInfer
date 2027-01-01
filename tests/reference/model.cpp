@@ -1,4 +1,5 @@
 #include "weights/loader.hpp"
+#include "kernels/gemm/matmul.hpp"
 #include "plan/hybrid.hpp"
 #include "models/qwen4_moe/config.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -22,6 +23,55 @@ void fails(auto action, std::string_view reason) {
         throw;
     }
     throw std::logic_error("expected failure " + std::string(reason));
+}
+
+void qwen38_layout() {
+    Metadata m;
+    m.strings["general.architecture"] = "qwen35";
+    m.numbers["qwen35.embedding_length"] = 5120;
+    m.numbers["qwen35.nextn_predict_layers"] = 1;
+    m.reals["qwen35.rope.freq_base"] = 1e7;
+    m.reals["qwen35.attention.layer_norm_rms_epsilon"] = 1e-6;
+    const auto &arch = architecture(m);
+    const auto config = configure_hybrid(arch, m, 4096, 512);
+    require(config.plan.steps().size() == 64 && config.shape.replicas() == 3 &&
+            config.shape.local_heads().queries == 12, "27B trunk geometry");
+    require(arch.schema().size() == 851 && arch.row_stacks().size() == 96 &&
+            arch.unused_weights(m).size() == 15, "27B weight counts");
+    auto weights = arch.schema();
+    for (auto &w : weights) {
+        if (w.source.type == Type::q8)
+            w.source.type = Type::iq4;
+        if (w.source.name == "blk.0.ssm_beta.weight") {
+            require(w.split.ranges[1] == std::vector<Range>{{8, 8}, {24, 8}, {40, 8}},
+                    "27B GDN replica order");
+            auto actual = w.source;
+            actual.type = Type::f16;
+            arch.validate_type(w.source, actual);
+            m.numbers["qwen35.embedding_length"] = 4096;
+            fails([&] { architecture(m).validate_type(w.source, actual); }, "unsupported");
+        }
+        if (w.source.name == "blk.0.attn_gate.weight") {
+            auto actual = w.source;
+            actual.type = Type::f16;
+            fails([&] { arch.validate_type(w.source, actual); }, "unsupported");
+        }
+    }
+    // One shared allocation per rank, even with 64 layers and multiple sessions.
+    PlanOptions options;
+    options.parallel = 2;
+    for (unsigned batch : {511u, 512u, 2048u}) {
+        options.batch = batch;
+        const auto base = budget(arch, {}, options);
+        const auto full = budget(arch, weights, options);
+        const auto layout = quant::layout(Type::iq4, 5120, 8704, RowPolicy::automatic);
+        require(full.workspace == base.workspace + quant::scalar_ffn_workspace({layout}, batch),
+                "27B scalar workspace budget");
+    }
+    m.numbers["qwen35.nextn_predict_layers"] = 0;
+    require(arch.unused_weights(m).empty(), "trunk-only checkpoint");
+    m.numbers["qwen35.nextn_predict_layers"] = 2;
+    fails([&] { arch.validate(m); }, "nextn_predict_layers");
 }
 
 void mtp_layout() {
@@ -138,6 +188,7 @@ void tokenizer(const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        qwen38_layout();
         mtp_layout();
         placement();
         packing();

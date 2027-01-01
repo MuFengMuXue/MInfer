@@ -220,6 +220,12 @@ ModelPlan open_model(const std::filesystem::path &first, const std::filesystem::
         arch.validate(header);
         ModelPlan plan{arch, std::move(header), {first}, {}};
         auto schema = arch.schema();
+        std::set<std::string> unused;
+        if (arch.unused_weights)
+            for (auto &w : arch.unused_weights(plan.meta)) {
+                unused.insert(w.source.name);
+                schema.push_back(std::move(w));
+            }
         std::map<std::string, Weight> expected;
         for (auto &w : schema)
             expected.emplace(w.source.name, std::move(w));
@@ -262,6 +268,8 @@ ModelPlan open_model(const std::filesystem::path &first, const std::filesystem::
                 if (t.shape != w.source.shape)
                     throw runtime_error(t.name + " invalid shape");
                 plan.arch.validate_type(w.source, t);
+                if (unused.contains(t.name))
+                    continue;
                 w.source = std::move(t);
                 validate_slice(w);
                 plan.weights.push_back(std::move(w));

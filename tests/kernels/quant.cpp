@@ -6,6 +6,7 @@
 #include "models/blocks/common/scratch.hpp"
 #include "models/blocks/residual/residual.hpp"
 #include "kernels/gemm/matmul.hpp"
+#include "kernels/gemm/projection.hpp"
 #include "kernels/gemm/verify.hpp"
 #include "kernels/sampling/sampling.hpp"
 #include "kernels/gemm/tile.hip.hpp"
@@ -150,6 +151,18 @@ void check_dispatch() {
             scalar_ffn_workspace({layout(Type::iq4, k, 2048, RowPolicy::automatic)}, 4096))
             throw std::runtime_error("scalar FFN workspace mismatch");
     }
+    constexpr size_t large_bytes = size_t{8704} * 5120 * 34 / 32;
+    for (unsigned k : {5120u, 8704u}) {
+        const unsigned rows = k == 5120 ? 8704 : 5120;
+        for (auto type : {Type::iq4, Type::q8}) {
+            const Binding w{layout(type, k, rows, RowPolicy::automatic)};
+            const bool active = type == Type::iq4 ? iq4_bytes != 0 : q8_bytes != 0;
+            if (scalar_ffn_workspace(w, 511) ||
+                scalar_ffn_workspace(w, 512) != (active ? large_bytes : 0) ||
+                scalar_ffn_workspace({layout(type, k, rows - 256, RowPolicy::automatic)}, 4096))
+                throw std::runtime_error("27B scalar FFN workspace mismatch");
+        }
+    }
     auto expect = [](Type type, unsigned rows, unsigned k, unsigned stride, unsigned limit) {
         const auto l = layout(type, k, rows, RowPolicy::automatic);
         if (l.payload_stride != stride || narrow_columns(l, limit) != 2 ||
@@ -205,6 +218,42 @@ template <class T> struct Buffer {
         return dst;
     }
 };
+
+void check_gdn_dot2(unsigned n) {
+    constexpr unsigned width = 5120, rows = 48;
+    const auto l = layout(Type::f16, width, rows, RowPolicy::automatic);
+    std::vector<_Float16> weights(rows * width);
+    std::vector<float> x(n * width);
+    unsigned seed = 7;
+    auto sample = [&] {
+        seed = 1664525 * seed + 1013904223;
+        return float(int(seed >> 16) - 32768) / 32768.f;
+    };
+    for (auto &w : weights)
+        w = _Float16(sample());
+    for (auto &v : x)
+        v = sample();
+    Buffer<_Float16> w(weights.size());
+    Buffer<float> input(x.size()), out(n * rows);
+    w.upload(weights);
+    input.upload(x);
+    check(project({l, reinterpret_cast<char *>(w.ptr), nullptr}, input.ptr, out.ptr, n, nullptr));
+    const auto y = out.read(n * rows);
+    const auto *flag = std::getenv("MINFER_GDN_FP16_DOT2");
+    const bool dot = !flag || std::string_view(flag) != "0";
+    double max_error = 0;
+    for (unsigned i = 0; i < y.size(); ++i) {
+        double sum = 0;
+        for (unsigned k = 0; k < width; ++k) {
+            const float v = x[i / rows * width + k];
+            sum += double(weights[i % rows * width + k]) * (dot ? float(_Float16(v)) : v);
+        }
+        if (!std::isfinite(y[i]) || std::abs(y[i] - sum) > 1e-4)
+            throw std::runtime_error("GDN beta/alpha projection differs from CPU reference");
+        max_error = std::max(max_error, std::abs(y[i] - sum));
+    }
+    std::cout << "GDN tokens=" << n << " max_abs_error=" << max_error << "\n";
+}
 
 // Compare complete projections against the regular LDS kernel, including
 // the last K stripe where the scalar path must stop prefetching.
@@ -829,6 +878,11 @@ int main(int argc, char **argv) {
         check_tile<Type::q8, 4>();
         if (argc == 1)
             return 0;
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-gdn-dot2") {
+            for (unsigned n : {1u, 31u, 32u, 65u})
+                check_gdn_dot2(n);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-tp-norm") {
             for (unsigned n : {1u, 2u, 5u, 8u})
                 check_tp_norm(n);

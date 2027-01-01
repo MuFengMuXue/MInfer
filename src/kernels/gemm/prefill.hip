@@ -266,6 +266,17 @@ void launch_repacked(const Binding &w, const Activations &x, float *out, float *
         row, x.values, x.scales, out, peer, tokens, {}, nullptr, 0, 0);
 }
 
+// Each workgroup covers 256 rows. The 27B matrices require smaller
+// cache slices so that both 8704 and 5120 rows are covered exactly.
+unsigned scalar_ffn_row_blocks(const QuantLayout &l, unsigned max_tokens) {
+    if ((l.rows == 6144 && l.k == 4096) || (l.rows == 4096 && l.k == 6144))
+        return repacked::local_q8_row_blocks;
+    if (max_tokens >= 512 &&
+        ((l.rows == 8704 && l.k == 5120) || (l.rows == 5120 && l.k == 8704)))
+        return 2;
+    return 0;
+}
+
 bool scalar_ffn_shape(const Binding &w, unsigned max_tokens) {
     static const bool q8 = [] {
         const char *e = std::getenv("MINFER_Q8_FFN_SCALAR");
@@ -283,12 +294,9 @@ bool scalar_ffn_shape(const Binding &w, unsigned max_tokens) {
     } else if (l.type != Type::q8 || !q8 || l.payload_bytes != l.k) {
         return false;
     }
-    if (l.scale != Scale::fp16 || l.scale_stride != l.k / 16 ||
-        l.payload_stride < l.payload_bytes || l.payload_stride % 16 ||
-        !l.k || l.k > UINT32_MAX || !l.rows || l.rows > INT32_MAX ||
-        l.k % 256 || l.rows % 2048)
-        return false;
-    return (l.rows == 6144 && l.k == 4096) || (l.rows == 4096 && l.k == 6144);
+    return scalar_ffn_row_blocks(l, max_tokens) && l.scale == Scale::fp16 &&
+           l.scale_stride == l.k / 16 && l.payload_stride >= l.payload_bytes &&
+           l.payload_stride % 16 == 0;
 }
 
 hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsigned tokens,
@@ -314,7 +322,8 @@ hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsign
     if (const auto error = hipGetLastError(); error != hipSuccess)
         return error;
     const repacked::WRow packed{payload, scales, rows, blocks, 0};
-    const dim3 grid(repacked::local_q8_row_blocks, tokens / 32, rows / 2048);
+    const unsigned row_blocks = scalar_ffn_row_blocks(l, tokens);
+    const dim3 grid(row_blocks, tokens / 32, rows / (256 * row_blocks));
     if (peer)
         repacked::dense_q8_scalar_peer<true><<<grid, 256, 0, stream>>>(
             packed, x.values, x.scales, out, tokens, peer);
@@ -477,7 +486,7 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
     // Restrict the path to measured local and BF16 peer shapes.
     const auto &l = w.layout;
     const auto scalar_bytes = scalar_ffn_workspace(w, tokens);
-    if (scalar_bytes && l.rows == 4096 && l.k == 6144 && tokens >= 32 && tokens <= 4096 &&
+    if (scalar_bytes && l.rows < l.k && tokens >= 32 && tokens <= 4096 &&
         tokens % 32 == 0 && (!peer || peer_bf16) && workspace.size() >= scalar_bytes &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
@@ -674,7 +683,7 @@ hipError_t dense_swiglu_repacked(const Binding &gate, const Binding &up, Activat
         return hipErrorNotSupported;
     const auto scalar_bytes = scalar_ffn_workspace(gate, tokens);
     if (gate_out && up_out && scalar_bytes && scalar_bytes == scalar_ffn_workspace(up, tokens) &&
-        a.rows == 6144 && a.k == 4096 && tokens >= 32 && tokens <= 4096 && tokens % 32 == 0 &&
+        a.rows > a.k && tokens >= 32 && tokens <= 4096 && tokens % 32 == 0 &&
         workspace.size() >= scalar_bytes &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(input.values) % 64 == 0 &&

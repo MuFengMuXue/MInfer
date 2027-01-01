@@ -19,7 +19,7 @@ struct Geometry {
     }
     constexpr bool supports_blocks(unsigned capacity) const {
         return valid() && (!window || window >= capacity) && width == 256 &&
-               capacity >= 512 && (queries / kv_heads) % 4 == 0;
+               capacity >= 512 && (queries / kv_heads) % 2 == 0;
     }
     bool operator==(const Geometry &) const = default;
 };

@@ -36,6 +36,7 @@ void qwen38_layout() {
     const auto config = configure_hybrid(arch, m, 4096, 512);
     require(config.plan.steps().size() == 64 && config.shape.replicas() == 3 &&
             config.shape.local_heads().queries == 12, "27B trunk geometry");
+    require(config.shape.local_heads().supports_blocks(4096), "27B blocked KV layouts");
     require(arch.schema().size() == 851 && arch.row_stacks().size() == 96 &&
             arch.unused_weights(m).size() == 15, "27B weight counts");
     auto weights = arch.schema();

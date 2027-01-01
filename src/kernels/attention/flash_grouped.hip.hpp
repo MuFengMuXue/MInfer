@@ -27,7 +27,7 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
     static_assert(!Indexed || (Parts && BlockValue && !Sparse));
     static_assert(!Parts || (!QuantOut && !Sparse));
     static_assert(Heads == 1 || Heads == 2 || Heads == 4 || Heads == 6);
-    static_assert(!Dense || (!Sparse && !Parts && Heads == 4 && BlockKey && BlockValue));
+    static_assert(!Dense || (!Sparse && !Parts && (Heads == 4 || Heads == 6) && BlockKey && BlockValue));
     static_assert(!PairRows || (Dense && QuantOut));
     static_assert(width == 256 || width == 512);
     static_assert(!QuantOut || width == 256);

@@ -24,21 +24,6 @@ cmake --build build
 ```
 *注意如果有PLE词表需要传入--ple "path/to/ple"*
 
-### Qwen3.8-27B 文本推理
-
-直接传入 `qwen38_27b_iq4_nl.gguf`。加载器根据 `qwen35` 元数据选择 64 层主干，校验附带的 MTP 层后跳过其加载。当前支持纯文本输入。
-
-GDN 的 F16 Beta/Alpha 合并投影默认使用 gfx906 的 `v_dot2_f32_f16`，将输入舍入到 FP16，以 FP32 累加和输出。舍入可能影响生成结果。启动前设置 `MINFER_GDN_FP16_DOT2=0` 可保留 FP32 输入并使用通用投影。
-
-### 可选的 GDN 连续 FMA
-
-启动前设置 `MINFER_GDN_SCAN_FMA=1`，可在 gfx906 上为符合条件的 Qwen4 TP2 预填充块启用连续 FMA。它会改变 FP32 累加顺序，可能改变专家选择和生成结果。默认关闭，取消设置或设为 `0` 即可恢复原有归约顺序。
-
-`MINFER_GDN_SCAN_ASM=0` 优先级更高，会禁用两种 GDN Scan 汇编路径。当分块长度不能被 8 整除时，仍使用 HIP。
-
-### IQ4_NL 稠密 FFN
-
-Qwen3.5-9B 和 Qwen3.8-27B 在 TP2 下默认对 512～4096 且长度为 32 倍数的 IQ4_NL 预填充块启用 SGPR FFN。每卡分别复用 25.5 MiB 和 45.16 MiB 临时显存，转置时按码表展开权重，解码布局不变。设置 `MINFER_IQ4_FFN_SCALAR=0` 可关闭。Q8 由 `MINFER_Q8_FFN_SCALAR` 独立控制，27B 的 Q8 路径也从 512 个 token 起启用。
 
 ## 测试数据
 
@@ -47,10 +32,6 @@ Qwen3.5-9B 和 Qwen3.8-27B 在 TP2 下默认对 512～4096 且长度为 32 倍�
 ### Qwen4-35B-A3B（IQ4_NL 主权重 + Q8_0 PLE）
 
 ![Qwen4-35B-A3B 上下文扩展实测](assets/bench-release-qwen4.svg)
-
-### Qwen3.5-9B · IQ4_NL
-
-![Qwen3.5-9B IQ4_NL 上下文扩展实测](assets/bench-release-qwen35-iq4.svg)
 
 ### Qwen3.5-9B · Q8_0
 

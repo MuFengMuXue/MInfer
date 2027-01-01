@@ -49,10 +49,6 @@ Test environment: dual AMD Instinct MI50 (16 GiB, gfx906, 150 W), ROCm 7.14, TP2
 
 ![Qwen4-35B-A3B context scaling benchmark](assets/bench-release-qwen4.svg)
 
-### Qwen3.5-9B · IQ4_NL
-
-![Qwen3.5-9B IQ4_NL context scaling benchmark](assets/bench-release-qwen35-iq4.svg)
-
 ### Qwen3.5-9B · Q8_0
 
 ![Qwen3.5-9B Q8_0 context scaling benchmark](assets/bench-release-qwen35-q8.svg)

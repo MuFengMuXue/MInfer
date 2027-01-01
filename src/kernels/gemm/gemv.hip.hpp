@@ -141,7 +141,7 @@ __global__ void gemv_iq4_pairs(Activations x, SharedMatmulTarget t0, SharedMatmu
         target.payload + size_t(local) * target.stride);
     const auto *scales = target.scales + size_t(local) * Blocks;
     float sum = 0.f;
-#pragma unroll 2
+#pragma unroll
     for (unsigned i = 0; i < Blocks; i += 16) {
         const unsigned b = i + lane;
         const int dot = dot32(Traits::unpack(base[b]), reinterpret_cast<const Int8Block *>(x.values)[b]);

@@ -190,13 +190,17 @@ hipError_t launch(Matrix w, Activations x, float *output, unsigned tokens, hipSt
         if constexpr (T == Type::q8) {
             const bool projection = w.rows >= 4096 && w.rows <= 8192 &&
                                     (w.blocks == 64 || w.blocks == 128 || w.blocks == 192);
-            if ((projection || (w.blocks == 128 && w.rows >= 65536)) && q8_halves_enabled()) {
+            const bool vocab = w.rows >= 65536 &&
+                               (w.blocks == 128 || w.blocks == 160);
+            if ((projection || vocab) && q8_halves_enabled()) {
                 const SharedMatmulTarget target{w.payload, w.scales, w.stride, output, w.rows};
                 const unsigned grid = (w.rows - 1) / 16 + 1;
                 if (w.blocks == 64)
                     gemv_q8_halves<64><<<grid, 256, 0, stream>>>(x, target);
                 else if (w.blocks == 128)
                     gemv_q8_halves<128><<<grid, 256, 0, stream>>>(x, target);
+                else if (w.blocks == 160)
+                    gemv_q8_halves<160><<<grid, 256, 0, stream>>>(x, target);
                 else
                     gemv_q8_halves<192><<<grid, 256, 0, stream>>>(x, target);
                 return hipGetLastError();

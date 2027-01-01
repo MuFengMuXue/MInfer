@@ -948,6 +948,51 @@ void check_verify_q8(unsigned rows) {
             if (tied[row] != (row < rows / 32 ? 0.f : -FLT_MAX))
                 throw std::runtime_error("shortlist tie mismatch");
         values.upload(s.bytes);
+
+        // The compact candidate path must quantize exactly like quantize()
+        // and reduce the same shortlisted exact scores without a full array.
+        std::vector<float> raw(s.x.begin(), s.x.begin() + k);
+        Buffer<float> input(k);
+        input.upload(raw);
+        Buffer<int8_t> qvalues(k), ref_values(k);
+        Buffer<float> qscales(k / 32), ref_scales(k / 32);
+        const Activations quantized{qvalues.ptr, qscales.ptr};
+        const Activations reference{ref_values.ptr, ref_scales.ptr};
+        constexpr unsigned first = 1024;
+        Buffer<GreedyCandidate> candidate(1);
+        Buffer<unsigned> compact_workspace(draft_shortlist_workspace_words(w));
+        check(draft_shortlist_candidate(w, table.ptr, input.ptr, quantized, first,
+                                        candidate.ptr, compact_workspace.ptr, nullptr));
+        check(quantize(input.ptr, reference, 1, k, nullptr));
+        if (qvalues.read(k) != ref_values.read(k) ||
+            std::memcmp(qscales.read(k / 32).data(), ref_scales.read(k / 32).data(),
+                        (k / 32) * sizeof(float)))
+            throw std::runtime_error("compact shortlist quantization mismatch");
+        check(draft_shortlist(w, table.ptr, reference, output.ptr, workspace.ptr, nullptr));
+        const auto exact = output.read(rows);
+        float best = -INFINITY;
+        unsigned best_row = UINT32_MAX;
+        bool bad = false;
+        for (unsigned row = 0; row < rows; ++row) {
+            const float score = exact[row];
+            bad |= !std::isfinite(score);
+            if (score > best || (score == best && row < best_row)) {
+                best = score;
+                best_row = row;
+            }
+        }
+        const auto got = candidate.read(1)[0];
+        if (got.nonfinite != unsigned(bad) || got.index != first + best_row ||
+            std::memcmp(&got.value, &best, sizeof(float)))
+            throw std::runtime_error("compact shortlist candidate mismatch");
+        // All-zero input ties at every level: lowest token in the shard wins.
+        std::vector<float> zeros(k, 0.f);
+        input.upload(zeros);
+        check(draft_shortlist_candidate(w, table.ptr, input.ptr, quantized, 777,
+                                        candidate.ptr, compact_workspace.ptr, nullptr));
+        const auto zero = candidate.read(1)[0];
+        if (zero.index != 777 || zero.value != 0.f || zero.nonfinite)
+            throw std::runtime_error("compact shortlist zero tie mismatch");
     }
     std::array<std::array<double, rounds>, 2> us{};
     for (unsigned r = 0; r < rounds; ++r) {

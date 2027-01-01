@@ -146,26 +146,32 @@ void update_dual(Shape s, const float *qk, float *matrix, const float *gates, co
         prediction = __shfl(sum, lane % dual_columns + dual_columns, lanes);
         if (!predict)
             core[(j * s.values + h) * width + t] = sum * rsqrtf(float(width));
-        // Only the low lane of each pair publishes this column. Keep the state
+        // Both lanes of each pair hold identical state. Let the low lane
+        // publish the first half of the rows and the high lane the second
+        // half, so one store instruction covers both segments. Keep the state
         // live for the next token instead of reloading a full matrix.
         if constexpr (Verify) {
-            if (!predict) {
-                float *dst = j + 1 == tokens ? column
-                    : snapshots + j * pitch_floats + h * width * width + t;
+            const bool live = j + 1 == tokens;
+            float *dst = live ? column
+                : snapshots + j * pitch_floats + h * width * width + t;
+            float *half = dst + (predict ? (width / 2) * width : 0);
 #pragma unroll
-                for (unsigned i = 0; i < width; ++i)
-                    dst[i * width] = state[i];
+            for (unsigned i = 0; i < width / 2; ++i) {
+                const float value = predict ? state[i + width / 2] : state[i];
+                if (live)
+                    half[i * width] = value;
+                else
+                    __builtin_nontemporal_store(value, &half[i * width]);
             }
         }
         decay = next_decay;
         __syncthreads();
     }
     if constexpr (!Verify) {
-        if (!predict) {
+        float *half = column + (predict ? (width / 2) * width : 0);
 #pragma unroll
-            for (unsigned i = 0; i < width; ++i)
-                column[i * width] = state[i];
-        }
+        for (unsigned i = 0; i < width / 2; ++i)
+            half[i * width] = predict ? state[i + width / 2] : state[i];
     }
 }
 

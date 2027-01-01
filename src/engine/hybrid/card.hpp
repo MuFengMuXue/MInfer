@@ -137,6 +137,7 @@ struct HybridRunner::Card {
     residual::Weights final_mixer{};
     quant::Binding output_weight{};
     unsigned *draft_table{};
+    bool shortlist_greedy{};
     quant::Binding token_table{};
     unsigned ple_table_rows{};
     unsigned ple_rows_capacity{};

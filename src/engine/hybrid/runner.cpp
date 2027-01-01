@@ -733,6 +733,7 @@ void HybridRunner::score(std::span<const uint32_t> tokens, std::span<const uint3
 }
 
 void HybridRunner::Card::greedy_output(unsigned row, float cap, bool draft) {
+    shortlist_greedy = false;
     if (!draft || !enabled("MINFER_MTP_Q8_HEAD", true) || cap ||
         !quant::verify_q8_supported(output_weight)) {
         output(row, 1, cap);
@@ -741,13 +742,16 @@ void HybridRunner::Card::greedy_output(unsigned row, float cap, bool draft) {
     const auto *input = path.finish(scratch, final_mixer, row, 1);
     auto tmp = scratch;
     const auto x = tmp.activations(shape.hidden);
-    check(quant::quantize(input, x, 1, shape.hidden, stream), rank, "draft head quantization");
     if (draft_table) {
-        auto *workspace = tmp.take<unsigned>(256 + shard_width / 32);
-        check(quant::draft_shortlist(output_weight, draft_table, x, scores, workspace, stream),
+        auto *workspace = tmp.take<unsigned>(quant::draft_shortlist_workspace_words(output_weight));
+        check(quant::draft_shortlist_candidate(output_weight, draft_table, input, x,
+                                               unsigned(rank) * shard_width, candidate,
+                                               workspace, stream),
               rank, "draft shortlist");
+        shortlist_greedy = true;
         return;
     }
+    check(quant::quantize(input, x, 1, shape.hidden, stream), rank, "draft head quantization");
     const quant::MatmulTarget head{&output_weight, scores};
     check(quant::matmul_shared(x, &head, 1, stream), rank, "draft head");
 }

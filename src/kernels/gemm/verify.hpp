@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/gemm/matmul.hpp"
+#include "kernels/sampling/sampling.hpp"
 #include <initializer_list>
 
 namespace minfer::quant {
@@ -19,6 +20,15 @@ size_t draft_table_words(const Binding &w);
 hipError_t build_draft_table(const Binding &w, unsigned *table, hipStream_t stream);
 hipError_t draft_shortlist(const Binding &w, const unsigned *table, Activations x, float *out,
                            unsigned *workspace, hipStream_t stream);
+// Aligned unsigned words needed by the compact candidate path.
+size_t draft_shortlist_workspace_words(const Binding &w);
+// Quantize input and pack its four-bit planes in one pass, screen the table,
+// rescore the winners, and reduce to one greedy candidate without touching
+// the full vocabulary score array.
+hipError_t draft_shortlist_candidate(const Binding &w, const unsigned *table,
+                                     const float *input, Activations x, unsigned first,
+                                     GreedyCandidate *out, unsigned *workspace,
+                                     hipStream_t stream);
 
 bool verify_q8_supported(const Binding &w);
 // Token-major K=2048 activations and output [tokens][w.rows], for 2..8 tokens.

@@ -284,6 +284,8 @@ void HybridRunner::Card::greedy_rows(unsigned count) {
 }
 
 void HybridRunner::Card::greedy_launch() {
+    if (shortlist_greedy)
+        return;
     check(
         vocab_candidate(scores, shard_width, rank * shard_width, candidate, candidate_partials, stream),
         rank, "greedy candidate");

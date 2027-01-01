@@ -19,10 +19,11 @@ template<unsigned N> struct Projections {
 // FMA chains and their reduction order for every output. Three- and four-row
 // verification use one-wave two-row blocks; other widths keep four-row blocks
 // where their larger shared-memory footprint still wins on gfx906.
-template<unsigned Tokens, Type T, unsigned N>
+template<unsigned Tokens, Type T, unsigned N, bool Compact = false>
 __global__ __launch_bounds__((Tokens == 3 || Tokens == 4) ? 64 : 128)
 void verify_kernel(Projections<N> projections, Activations a,
                    const unsigned *ids = nullptr) {
+    static_assert(!Compact || Tokens == 1);
     // Each block belongs to exactly one projection. Keep its output stride
     // independent so Q/K/V and GDN gates need no subsequent split.
     constexpr bool narrow = Tokens == 3 || Tokens == 4;
@@ -74,10 +75,15 @@ void verify_kernel(Projections<N> projections, Activations a,
         }
         sum = sum8_first(sum);
         if (!chain) {
-            unsigned row = start + r;
-            if constexpr (Tokens == 1)
-                row = ids[row];
-            out[size_t(token) * w.rows + row] = sum;
+            const unsigned group = start + r;
+            if constexpr (Compact)
+                out[group] = sum;
+            else {
+                unsigned row = group;
+                if constexpr (Tokens == 1)
+                    row = ids[row];
+                out[size_t(token) * w.rows + row] = sum;
+            }
         }
     }
 }
@@ -101,7 +107,7 @@ __global__ void pack_signs(Matrix w, unsigned *table) {
         bits |= unsigned(q[i] * scale < 0) << i;
         norm += abs(int(q[i]));
     }
-    table[b * w.rows + slot] = bits;
+    table[((b >> 2) * w.rows + slot) * 4 + (b & 3)] = bits;
     const float magnitude = reduce<64>(norm * fabsf(scale));
     if (!b)
         table[blocks * w.rows + slot] = __float_as_uint(magnitude);
@@ -121,22 +127,49 @@ __global__ void pack_planes(Activations x, uint4 *planes) {
         planes[i / 32] = p;
 }
 
+// Quantize and pack four-bit planes in one pass for the draft head.
+__global__ void quantize_planes(const float *input, Activations x, uint4 *planes,
+                                unsigned blocks) {
+    const unsigned i = blockIdx.x * 128 + threadIdx.x;
+    if (i / 32 >= blocks)
+        return;
+    quantize_value(input[i], x, i);
+    const int v = __float2int_rn(x.values[i] * (7.f / 127.f));
+    uint4 p;
+    const unsigned shift = threadIdx.x & 32;
+    p.x = __ballot(v & 1) >> shift;
+    p.y = __ballot(v & 2) >> shift;
+    p.z = __ballot(v & 4) >> shift;
+    p.w = __ballot(v & 8) >> shift;
+    if (!(i % 32))
+        planes[i / 32] = p;
+}
+
+__device__ __forceinline__ int screen_dot(unsigned neg, uint4 p) {
+    // XOR complements the bits of negative-weight entries. The signed
+    // four-bit complement is -v-1, hence one correction per negative.
+    return __popc(neg ^ p.x) + 2 * __popc(neg ^ p.y) +
+           4 * __popc(neg ^ p.z) - 8 * __popc(neg ^ p.w) + __popc(neg);
+}
+
+template <bool Clear>
 __global__ void screen(const unsigned *table, unsigned rows, const uint4 *planes,
                        const float *scales, float *out, unsigned *ids) {
     const unsigned slot = blockIdx.x * 64 + threadIdx.x;
     const unsigned row = token_id(slot, rows);
     // The greedy reducer treats nonfinite logits as an error.
-    out[slot] = -FLT_MAX;
+    if constexpr (Clear)
+        out[slot] = -FLT_MAX;
+    const auto *packed = reinterpret_cast<const uint4 *>(table);
     float score = 0;
-#pragma unroll 8
-    for (unsigned b = 0; b < blocks; ++b) {
-        const unsigned neg = table[b * rows + slot];
-        const auto p = planes[b];
-        // XOR complements the bits of negative-weight entries. The signed
-        // four-bit complement is -v-1, hence one correction per negative.
-        const int dot = __popc(neg ^ p.x) + 2 * __popc(neg ^ p.y) +
-                        4 * __popc(neg ^ p.z) - 8 * __popc(neg ^ p.w) + __popc(neg);
-        score += dot * scales[b];
+#pragma unroll 4
+    for (unsigned g = 0; g < blocks / 4; ++g) {
+        const uint4 masks = packed[g * rows + slot];
+        const unsigned b = 4 * g;
+        score += screen_dot(masks.x, planes[b]) * scales[b];
+        score += screen_dot(masks.y, planes[b + 1]) * scales[b + 1];
+        score += screen_dot(masks.z, planes[b + 2]) * scales[b + 2];
+        score += screen_dot(masks.w, planes[b + 3]) * scales[b + 3];
     }
     score *= __uint_as_float(table[blocks * rows + slot]);
     unsigned best = row;
@@ -151,6 +184,57 @@ __global__ void screen(const unsigned *table, unsigned rows, const uint4 *planes
     }
     if (!(slot % 32))
         ids[slot / 32] = best;
+}
+
+__device__ __forceinline__ void shortlist_merge(float &value, unsigned &index, unsigned &bad,
+                                                float other, unsigned other_index,
+                                                unsigned other_bad) {
+    if (other > value || (other == value && other_index < index)) {
+        value = other;
+        index = other_index;
+    }
+    bad |= other_bad;
+}
+
+__device__ __forceinline__ void shortlist_reduce_wave(float &value, unsigned &index, unsigned &bad) {
+#pragma unroll
+    for (int mask = 32; mask; mask >>= 1) {
+        shortlist_merge(value, index, bad, __shfl_xor(value, mask),
+                        __shfl_xor(index, mask), __shfl_xor(bad, mask));
+    }
+}
+
+__global__ __launch_bounds__(1024) void shortlist_candidate(
+        const unsigned *ids, const float *scores, unsigned groups, unsigned first,
+        GreedyCandidate *out) {
+    constexpr unsigned waves = 16;
+    __shared__ float values[waves];
+    __shared__ unsigned indices[waves], bads[waves];
+    const unsigned tid = threadIdx.x;
+    float value = -INFINITY;
+    unsigned index = UINT32_MAX, bad = 0;
+    for (unsigned g = tid; g < groups; g += blockDim.x) {
+        const float score = scores[g];
+        const unsigned row = ids[g];
+        bad |= !isfinite(score);
+        shortlist_merge(value, index, bad, score, row, 0);
+    }
+    shortlist_reduce_wave(value, index, bad);
+    if ((tid & 63u) == 0) {
+        const unsigned wave = tid >> 6;
+        values[wave] = value;
+        indices[wave] = index;
+        bads[wave] = bad;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        value = tid < waves ? values[tid] : -INFINITY;
+        index = tid < waves ? indices[tid] : UINT32_MAX;
+        bad = tid < waves ? bads[tid] : 0;
+        shortlist_reduce_wave(value, index, bad);
+        if (tid == 0)
+            out[0] = {value, index == UINT32_MAX ? UINT32_MAX : first + index, bad};
+    }
 }
 
 // One wave projects an embedding and its four HC streams. The first half of
@@ -278,6 +362,13 @@ size_t draft_table_words(const Binding &w) {
     return w.layout.rows * (blocks + 1);
 }
 
+size_t draft_shortlist_workspace_words(const Binding &w) {
+    if (!draft_table_words(w))
+        return 0;
+    // Planes (4 * blocks words), group ids, and compact exact scores.
+    return 4 * blocks + 2 * (w.layout.rows / 32);
+}
+
 hipError_t build_draft_table(const Binding &w, unsigned *table, hipStream_t stream) {
     if (!draft_table_words(w) || !table)
         return hipErrorInvalidValue;
@@ -300,10 +391,39 @@ hipError_t draft_shortlist(const Binding &w, const unsigned *table, Activations 
     pack_planes<<<8, 256, 0, stream>>>(x, planes);
     if (auto status = hipGetLastError(); status != hipSuccess)
         return status;
-    screen<<<m.rows / 64, 64, 0, stream>>>(table, m.rows, planes, x.scales, out, ids);
+    screen<true><<<m.rows / 64, 64, 0, stream>>>(table, m.rows, planes, x.scales, out, ids);
     if (auto status = hipGetLastError(); status != hipSuccess)
         return status;
     verify_kernel<1, Type::q8><<<m.rows / 128, 128, 0, stream>>>(Projections<1>{{{m, out}}}, x, ids);
+    return hipGetLastError();
+}
+
+hipError_t draft_shortlist_candidate(const Binding &w, const unsigned *table,
+                                     const float *input, Activations x, unsigned first,
+                                     GreedyCandidate *out, unsigned *workspace,
+                                     hipStream_t stream) {
+    Matrix m{w.payload, reinterpret_cast<const uint16_t *>(w.scales), unsigned(w.layout.rows),
+             blocks, w.layout.payload_stride};
+    const size_t words = draft_shortlist_workspace_words(w);
+    if (!words || !table || !input || !x.values || !x.scales || !out || !workspace ||
+        reinterpret_cast<uintptr_t>(workspace) % alignof(uint4) ||
+        reinterpret_cast<uintptr_t>(x.values) % alignof(Int8Block))
+        return hipErrorInvalidValue;
+    auto *planes = reinterpret_cast<uint4 *>(workspace);
+    const unsigned groups = m.rows / 32;
+    auto *ids = workspace + 4 * blocks;
+    auto *scores = reinterpret_cast<float *>(ids + groups);
+    quantize_planes<<<(m.blocks * 32 + 127) / 128, 128, 0, stream>>>(input, x, planes, m.blocks);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    screen<false><<<m.rows / 64, 64, 0, stream>>>(table, m.rows, planes, x.scales, nullptr, ids);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    verify_kernel<1, Type::q8, 1, true><<<m.rows / 128, 128, 0, stream>>>(
+        Projections<1>{{{m, scores}}}, x, ids);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    shortlist_candidate<<<1, 1024, 0, stream>>>(ids, scores, groups, first, out);
     return hipGetLastError();
 }
 

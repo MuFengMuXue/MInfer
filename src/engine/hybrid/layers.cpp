@@ -98,12 +98,13 @@ void HybridRunner::Card::apply_ple_row(const BoundStep &step, ple::History histo
 }
 
 void HybridRunner::Card::apply_ple_device(const BoundStep &step, ple::History history,
-                                   const unsigned *position, unsigned row) {
+                                          const unsigned *position, unsigned row, unsigned tokens,
+                                          ple::Snapshots snapshots) {
     const auto groups = path.shape();
-    const unsigned rows = heads_for(step);
-    const auto work = ple::workspace(scratch, groups, 1, rows);
-    check(ple::apply_device(groups, step.ple, history, work, ple_rows_dev + row * rows, rows,
-                            position, path.values() + row * groups.channels(), stream),
+    const unsigned heads = heads_for(step);
+    const auto work = ple::workspace(scratch, groups, tokens, tokens * heads);
+    check(ple::apply_device(groups, step.ple, history, work, ple_rows_dev + row * heads, tokens * heads,
+                            position, path.values() + row * groups.channels(), stream, snapshots),
           rank, "PLE");
 }
 

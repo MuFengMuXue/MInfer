@@ -27,5 +27,5 @@ hipError_t apply(Groups shape, Weights w, History history, Workspace tmp, std::s
 // and are updated outside the captured graph.
 hipError_t apply_device(Groups shape, Weights w, History history, Workspace tmp,
                         const uint32_t *rows, unsigned row_count, const unsigned *position,
-                        float *residual, hipStream_t stream);
+                        float *residual, hipStream_t stream, Snapshots snapshots = {});
 } // namespace minfer::ple

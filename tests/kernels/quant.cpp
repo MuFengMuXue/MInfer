@@ -570,6 +570,45 @@ void check_draft_kv() {
     }
 }
 
+void check_verify_shared(Type type) {
+    constexpr unsigned k = 2048, rows = 6144;
+    Sample s(type, rows, k, 8, RowPolicy::automatic);
+    for (size_t i = 0; i < s.scales.size(); ++i)
+        s.scales[i] *= 0.0031f * (1 + i % 17);
+    Buffer<char> data(s.packed.size());
+    Buffer<float> scales(s.scales.size()), output(8 * rows);
+    Buffer<int8_t> values(s.bytes.size());
+    data.upload(s.packed);
+    scales.upload(s.scales);
+    values.upload(s.bytes);
+    const Activations x{values.ptr, scales.ptr};
+    auto slice = [&](unsigned start, unsigned count) {
+        auto l = s.l;
+        l.rows = count;
+        return Binding{l, data.ptr + start * l.payload_stride,
+                       data.ptr + l.scale_offset + start * l.scale_stride};
+    };
+    const auto a = slice(0, 4096), b = slice(4096, 2048);
+    const auto c = slice(4096, 1536), d = slice(5632, 512);
+    for (unsigned n = 2; n <= 8; ++n) {
+        auto compare = [&](std::initializer_list<MatmulTarget> targets) {
+            for (auto [w, dst] : targets)
+                for (unsigned i = 0; i < n; ++i)
+                    check(matmul(*w, {x.values + i * k, x.scales + i * (k / 32)},
+                                 dst + i * w->layout.rows, 1, nullptr));
+            const auto expected = output.read(n * rows);
+            check(hipMemset(output.ptr, 0xff, n * rows * sizeof(float)));
+            check(verify_shared(targets, x, n, nullptr));
+            const auto actual = output.read(n * rows);
+            if (std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)))
+                throw std::runtime_error("shared verification projections differ from single-row GEMV");
+        };
+        compare({{&a, output.ptr}, {&b, output.ptr + 4096 * n}});
+        if (type == Type::q8)
+            compare({{&a, output.ptr}, {&c, output.ptr + 4096 * n}, {&d, output.ptr + 5632 * n}});
+    }
+}
+
 void check_verify_q8(unsigned rows) {
     constexpr unsigned k = 2048;
     Sample s(Type::q8, rows, k, 8, RowPolicy::automatic);
@@ -714,6 +753,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-draft") {
+            check_verify_shared(Type::iq4);
+            check_verify_shared(Type::q8);
             check_batch_candidates();
             check_draft_kv();
             check_draft_eh(Type::iq4);

@@ -4,11 +4,32 @@
 
 namespace minfer::quant {
 namespace {
+struct Projection {
+    Matrix w;
+    float *out;
+};
+
+template<unsigned N> struct Projections {
+    Projection targets[N];
+};
+
 // Share each weight load across all tokens. Preserve the eight single-token
 // FMA chains and their reduction order for every output.
-template<unsigned Tokens>
-__global__ __launch_bounds__(128) void verify_q8_kernel(Matrix w, Activations a, float *out,
-                                                           const unsigned *ids = nullptr) {
+template<unsigned Tokens, Type T, unsigned N>
+__global__ __launch_bounds__(128) void verify_kernel(Projections<N> projections, Activations a,
+                                                    const unsigned *ids = nullptr) {
+    // Each block belongs to exactly one projection. Keep its output stride
+    // independent so Q/K/V and GDN gates need no subsequent split.
+    unsigned start = blockIdx.x * 4;
+    auto [w, out] = projections.targets[0];
+#pragma unroll
+    for (unsigned i = 1; i < N; ++i) {
+        if (start >= w.rows) {
+            start -= w.rows;
+            w = projections.targets[i].w;
+            out = projections.targets[i].out;
+        }
+    }
     constexpr unsigned blocks = 64;
     __shared__ float2 terms[Tokens][4][blocks + 8];
     const unsigned tid = threadIdx.x, lane = tid % 64;
@@ -16,10 +37,10 @@ __global__ __launch_bounds__(128) void verify_q8_kernel(Matrix w, Activations a,
     float scales[2];
 #pragma unroll
     for (unsigned i = 0; i < 2; ++i) {
-        unsigned row = blockIdx.x * 4 + tid / 64 + i * 2;
+        unsigned row = start + tid / 64 + i * 2;
         if constexpr (Tokens == 1)
             row = ids[row];
-        weights[i] = w.load<Int8Block>(row, lane);
+        weights[i] = QuantTraits<T>::unpack(w.template load<typename QuantTraits<T>::Packed>(row, lane));
         scales[i] = fp16(w.scales[size_t(row) * blocks + lane]);
     }
 #pragma unroll
@@ -42,7 +63,7 @@ __global__ __launch_bounds__(128) void verify_q8_kernel(Matrix w, Activations a,
         }
         sum = reduce<8>(sum);
         if (!chain) {
-            unsigned row = blockIdx.x * 4 + r;
+            unsigned row = start + r;
             if constexpr (Tokens == 1)
                 row = ids[row];
             out[size_t(token) * w.rows + row] = sum;
@@ -209,7 +230,7 @@ hipError_t draft_shortlist(const Binding &w, const unsigned *table, Activations 
     screen<<<m.rows / 64, 64, 0, stream>>>(table, m.rows, planes, x.scales, out, ids);
     if (auto status = hipGetLastError(); status != hipSuccess)
         return status;
-    verify_q8_kernel<1><<<m.rows / 128, 128, 0, stream>>>(m, x, out, ids);
+    verify_kernel<1, Type::q8><<<m.rows / 128, 128, 0, stream>>>(Projections<1>{{{m, out}}}, x, ids);
     return hipGetLastError();
 }
 
@@ -218,23 +239,50 @@ bool verify_q8_supported(const Binding &w) {
            dense_supported(w, 1);
 }
 
-hipError_t verify_q8(const Binding &w, Activations a, unsigned tokens, float *out,
-                     hipStream_t stream) {
-    if (!verify_q8_supported(w) || !a.values || !a.scales || !out ||
+template<unsigned N, Type T = Type::q8>
+static hipError_t launch_verify(std::initializer_list<MatmulTarget> targets, Activations a,
+                                unsigned tokens, hipStream_t stream) {
+    if (targets.size() != N || !a.values || !a.scales ||
         reinterpret_cast<uintptr_t>(a.values) % alignof(Int8Block))
         return hipErrorInvalidValue;
-    Matrix m{w.payload, reinterpret_cast<const uint16_t *>(w.scales), unsigned(w.layout.rows),
-             64, w.layout.payload_stride};
+    Projections<N> projections{};
+    unsigned rows = 0, i = 0;
+    for (auto [weight, output] : targets) {
+        if (!weight || !output || weight->layout.type != T || weight->layout.k != 2048 ||
+            weight->layout.rows % 4 || weight->layout.rows > UINT32_MAX - rows || !dense_supported(*weight, 1))
+            return hipErrorInvalidValue;
+        const auto &w = *weight;
+        projections.targets[i++] = {{w.payload, reinterpret_cast<const uint16_t *>(w.scales),
+                                     unsigned(w.layout.rows), 64, w.layout.payload_stride}, output};
+        rows += w.layout.rows;
+    }
     switch (tokens) {
-    case 2: verify_q8_kernel<2><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
-    case 3: verify_q8_kernel<3><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
-    case 4: verify_q8_kernel<4><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
-    case 5: verify_q8_kernel<5><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
-    case 6: verify_q8_kernel<6><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
-    case 7: verify_q8_kernel<7><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
-    case 8: verify_q8_kernel<8><<<m.rows / 4, 128, 0, stream>>>(m, a, out); break;
+    case 2: verify_kernel<2, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 3: verify_kernel<3, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 4: verify_kernel<4, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 5: verify_kernel<5, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 6: verify_kernel<6, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 7: verify_kernel<7, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 8: verify_kernel<8, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
     default: return hipErrorInvalidValue;
     }
     return hipGetLastError();
+}
+
+hipError_t verify_q8(const Binding &w, Activations a, unsigned tokens, float *out,
+                     hipStream_t stream) {
+    return launch_verify<1>({{&w, out}}, a, tokens, stream);
+}
+
+hipError_t verify_shared(std::initializer_list<MatmulTarget> targets, Activations a,
+                         unsigned tokens, hipStream_t stream) {
+    if (targets.size() == 2) {
+        if (targets.begin()->weight && targets.begin()->weight->layout.type == Type::iq4)
+            return launch_verify<2, Type::iq4>(targets, a, tokens, stream);
+        return launch_verify<2>(targets, a, tokens, stream);
+    }
+    if (targets.size() != 3)
+        return hipErrorInvalidValue;
+    return launch_verify<3>(targets, a, tokens, stream);
 }
 } // namespace minfer::quant

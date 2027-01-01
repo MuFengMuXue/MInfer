@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/gemm/matmul.hpp"
+#include <initializer_list>
 
 namespace minfer::quant {
 // Input is [tokens,2048] embeddings followed by [tokens,4,2048] HC residuals.
@@ -18,4 +19,7 @@ bool verify_q8_supported(const Binding &w);
 // Token-major K=2048 activations and output [tokens][w.rows], for 2..8 tokens.
 hipError_t verify_q8(const Binding &w, Activations a, unsigned tokens, float *out,
                      hipStream_t stream);
+// Fuse two IQ4_NL or Q8 projections, or three Q8 projections, with the same input.
+hipError_t verify_shared(std::initializer_list<MatmulTarget> targets, Activations a,
+                         unsigned tokens, hipStream_t stream);
 } // namespace minfer::quant

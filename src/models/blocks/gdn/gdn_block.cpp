@@ -102,10 +102,8 @@ bool GdnVerify::project(Linear batch, Scratch scratch, const GdnWeights &w,
     qkvz = scratch.take(tokens * w.qkv_gate->layout.rows);
     ba = scratch.take(tokens * w.beta_alpha->layout.rows);
     tmp = scratch;
-    core::check(quant::verify_q8(*w.qkv_gate, first, tokens, qkvz, batch.stream),
-                batch.rank, "verification GDN QKVZ");
-    core::check(quant::verify_q8(*w.beta_alpha, first, tokens, ba, batch.stream),
-                batch.rank, "verification GDN beta/alpha");
+    core::check(quant::verify_shared({{w.qkv_gate, qkvz}, {w.beta_alpha, ba}}, first, tokens,
+                                     batch.stream), batch.rank, "verification GDN projections");
     return true;
 }
 

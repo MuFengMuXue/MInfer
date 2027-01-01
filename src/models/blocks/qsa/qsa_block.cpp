@@ -46,8 +46,8 @@ void fill_qsa(Linear batch, Scratch tmp, attention::Options options, const GqaWe
     auto *value = tmp.take(batch.n * kv);
     if (batch.n >= 2 && batch.n <= 8 && ready.values && ready.scales &&
         quant::verify_q8_supported(*w.key) && quant::verify_q8_supported(*w.value)) {
-        core::check(quant::verify_q8(*w.key, ready, batch.n, key, batch.stream), batch.rank, "draft K");
-        core::check(quant::verify_q8(*w.value, ready, batch.n, value, batch.stream), batch.rank, "draft V");
+        core::check(quant::verify_shared({{w.key, key}, {w.value, value}}, ready, batch.n, batch.stream),
+                    batch.rank, "draft KV");
     } else {
         batch.shared(input, ready, x, {{*w.key, key, "draft K"}, {*w.value, value, "draft V"}},
                      {tmp.next, tmp.left});
@@ -81,9 +81,8 @@ bool verify_qsa(Linear batch, Scratch tmp, attention::Options options, attention
     auto *v = tmp.take(n * kv);
     auto *context = tmp.take(n * width);
     const auto x = tmp.activations(n * width);
-    core::check(quant::verify_q8(*w.query, ready, n, q, batch.stream), batch.rank, "verify Q");
-    core::check(quant::verify_q8(*w.key, ready, n, k, batch.stream), batch.rank, "verify K");
-    core::check(quant::verify_q8(*w.value, ready, n, v, batch.stream), batch.rank, "verify V");
+    core::check(quant::verify_shared({{w.query, q}, {w.key, k}, {w.value, v}}, ready, n, batch.stream),
+                batch.rank, "verify QKV");
 
     // Below the tiled Flash threshold, both paths use one wave per head.
     // A single causal launch uses position_device[0] + row during graph replay.

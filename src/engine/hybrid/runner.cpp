@@ -496,7 +496,13 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                 parallel_ffn(si, B, false, false);
                 continue;
             }
-            if (!ffn && spec.ple) {
+            if (!ffn && spec.ple && capturing && causal && enabled("MINFER_MTP_PLE", true)) {
+                check(hipSetDevice(first), first, "select verification PLE device");
+                auto &card = *cards[first];
+                const auto state = session().layer(first, step.state_id);
+                const auto snapshots = session().reserve_ple_snapshots(first, step.state_id, B);
+                card.apply_ple_device(card.bound.at(si), state.ple, card.position_dev, 0, B, snapshots);
+            } else if (!ffn && spec.ple) {
                 for (unsigned i = 0; i < B; ++i) {
                     for (int r = first; r < end; ++r) {
                         check(hipSetDevice(r), r, "select batch PLE device");

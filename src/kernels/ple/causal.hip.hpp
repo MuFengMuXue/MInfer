@@ -34,6 +34,20 @@ __device__ float tap(const void *filter, Type type, size_t i) {
     return type == Type::bf16 ? __uint_as_float(unsigned(bits) << 16) : fp16(bits);
 }
 
+// Materialize partial prefixes before causal overwrites the live ring.
+// For each slot, find its most recent write at or before the prefix end.
+__global__ void snapshot_ring(unsigned channels, unsigned length, const unsigned *position,
+                              const float *ring, const float *normalized, Snapshots snapshots) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned slot = i / channels;
+    if (slot >= length)
+        return;
+    const unsigned last = blockIdx.y;
+    const unsigned age = ((*position + last) % length + length - slot) % length;
+    snapshots.ring[last * snapshots.stride + i] =
+        age <= last ? normalized[(last - age) * channels + i % channels] : ring[i];
+}
+
 // A lane owns one channel across the chunk. Read the oldest tap before
 // overwriting its ring slot, including when the chunk wraps multiple times.
 __global__ void causal(unsigned channels, unsigned tokens, unsigned position,

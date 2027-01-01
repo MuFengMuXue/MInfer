@@ -170,7 +170,8 @@ struct HybridRunner::Card {
                    std::span<const uint32_t> rows);
     void apply_ple_row(const BoundStep &step, ple::History history, unsigned pos,
                        std::span<const uint32_t> rows, unsigned row);
-    void apply_ple_device(const BoundStep &step, ple::History history, const unsigned *position, unsigned row = 0);
+    void apply_ple_device(const BoundStep &step, ple::History history, const unsigned *position,
+                          unsigned row = 0, unsigned tokens = 1, ple::Snapshots snapshots = {});
 
     // PLE updates the residual consumed by the attention mixer. Keep this
     // dependency identical for ordinary submission and graph capture.

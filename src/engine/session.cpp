@@ -146,6 +146,17 @@ void Session::prepare_verify(unsigned width) {
     guard.restore();
 }
 
+ple::Snapshots Session::reserve_ple_snapshots(unsigned rank, unsigned id, unsigned rows) {
+    auto &card = cards.at(rank);
+    const auto &slot = layout.layers.at(id);
+    if (phase != Phase::pending || !card.snapshots || !slot.ple_bytes || rows != planes + 1 ||
+        slot.ple_ring > layout.history_bytes || slot.ple_bytes > layout.history_bytes - slot.ple_ring ||
+        layout.history_bytes % sizeof(float))
+        throw std::logic_error("invalid verification PLE snapshots");
+    card.captured += planes * slot.ple_bytes;
+    return {reinterpret_cast<float *>(card.snapshots + slot.ple_ring), layout.history_bytes / sizeof(float)};
+}
+
 // The batched recurrence writes every partial prefix directly on the rank
 // stream. As with capture_row, graph replay restores this accounting.
 gdn::Snapshots Session::reserve_gdn_snapshots(unsigned rank, unsigned id, unsigned rows) {

@@ -1,13 +1,21 @@
 #include "models/blocks/ple/ple.hpp"
 #include "kernels/ple/causal.hip.hpp"
 #include "kernels/embedding/embedding.hpp"
+#include "kernels/gemm/verify.hpp"
 
 namespace minfer::ple {
 namespace {
 using namespace quant;
 
-hipError_t finish(Groups s, Weights w, History h, Workspace tmp, unsigned tokens, unsigned position,
-                  const unsigned *position_device, float *residual, hipStream_t stream) {
+hipError_t project(Groups s, Weights w, Workspace tmp, unsigned tokens, bool verify, hipStream_t stream) {
+    if (verify && s.width == 2048 && tokens >= 2 && tokens <= 8 &&
+        w.key.layout.type == w.value.layout.type && dense_supported(w.key, tokens) &&
+        dense_supported(w.value, tokens)) {
+        auto status = quantize(tmp.embedding, tmp.x, tokens, s.width, stream);
+        if (status != hipSuccess)
+            return status;
+        return verify_shared({{&w.key, tmp.key}, {&w.value, tmp.value}}, tmp.x, tokens, stream);
+    }
     auto status = project_repacked(w.key, tmp.embedding, tmp.x, tmp.key, tokens, stream);
     if (status == hipErrorNotSupported) {
         status = quantize(tmp.embedding, tmp.x, tokens, s.width, stream);
@@ -22,6 +30,13 @@ hipError_t finish(Groups s, Weights w, History h, Workspace tmp, unsigned tokens
         if (status == hipSuccess)
             status = matmul(w.value, tmp.x, tmp.value, tokens, stream);
     }
+    return status;
+}
+
+hipError_t finish(Groups s, Weights w, History h, Workspace tmp, unsigned tokens, unsigned position,
+                  const unsigned *position_device, float *residual, hipStream_t stream,
+                  Snapshots snapshots = {}) {
+    auto status = project(s, w, tmp, tokens, snapshots.ring != nullptr, stream);
     if (status != hipSuccess)
         return status;
     status = rms_norm(s, tokens, tmp.key, w.key_norm, tmp.normalized_key, stream);
@@ -38,6 +53,17 @@ hipError_t finish(Groups s, Weights w, History h, Workspace tmp, unsigned tokens
     status = rms_norm(s, tokens, tmp.gated, w.conv_norm, tmp.normalized, stream);
     if (status != hipSuccess)
         return status;
+    if (snapshots.ring && tokens > 1) {
+        const size_t length = (h.taps - 1) * h.dilation;
+        const size_t elements = length * s.channels();
+        if (!position_device || snapshots.stride < elements)
+            return hipErrorInvalidValue;
+        const dim3 grid((elements + 255) / 256, tokens - 1);
+        snapshot_ring<<<grid, 256, 0, stream>>>(s.channels(), length, position_device, h.ring,
+                                               tmp.normalized, snapshots);
+        if (auto error = hipGetLastError(); error != hipSuccess)
+            return error;
+    }
     causal<<<(s.channels() + 127) / 128, 128, 0, stream>>>(
         s.channels(), tokens, position, position_device, h, w.filter, w.filter_type, tmp.normalized,
         tmp.gated, tmp.convolved, residual);
@@ -71,7 +97,7 @@ hipError_t apply(Groups s, Weights w, History h, Workspace tmp, std::span<const 
 
 hipError_t apply_device(Groups s, Weights w, History h, Workspace tmp, const uint32_t *rows,
                         unsigned row_count, const unsigned *position, float *residual,
-                        hipStream_t stream) {
+                        hipStream_t stream, Snapshots snapshots) {
     const auto &table = w.table.layout;
     if (w.filter_type != Type::f32 && w.filter_type != Type::bf16 && w.filter_type != Type::f16)
         return hipErrorInvalidValue;
@@ -90,6 +116,6 @@ hipError_t apply_device(Groups s, Weights w, History h, Workspace tmp, const uin
     auto status = quant::embedding_device(w.table, rows, row_count, tmp.embedding, stream);
     if (status != hipSuccess)
         return status;
-    return finish(s, w, h, tmp, tokens, 0, position, residual, stream);
+    return finish(s, w, h, tmp, tokens, 0, position, residual, stream, snapshots);
 }
 } // namespace minfer::ple

@@ -76,6 +76,7 @@ private:
     // One snapshot per possible partial commit. Captured graphs retain these addresses.
     unsigned planes{};
     void prepare_verify(unsigned width);
+    ple::Snapshots reserve_ple_snapshots(unsigned rank, unsigned id, unsigned rows);
     gdn::Snapshots reserve_gdn_snapshots(unsigned rank, unsigned id, unsigned rows);
     void capture_row(unsigned rank, unsigned id, bool ple, unsigned row);
     void commit_prefix(std::span<const uint32_t> tokens);

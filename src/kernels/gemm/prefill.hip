@@ -293,6 +293,14 @@ unsigned scalar_ffn_row_blocks(const QuantLayout &l, unsigned max_tokens) {
          (l.rows == 8192 && l.k == 5120) || (l.rows == 6144 && l.k == 5120) ||
          (l.rows == 512 && l.k == 5120) || (l.rows == 5120 && l.k == 3072)))
         return 2;
+    if (max_tokens >= 512) {
+        // Muse-Glimmer 1.5 30B dense projections. 9984 = 39 * 256 so two
+        // row groups do not divide; three groups fit exactly.
+        if (l.rows == 9984 && l.k == 6656)
+            return 3;
+        if (l.rows == 2048 && l.k == 6656)
+            return 2;
+    }
     return 0;
 }
 

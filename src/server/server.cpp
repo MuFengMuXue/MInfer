@@ -4,6 +4,7 @@
 
 #include "cli/log.hpp"
 #include "minfer.hpp"
+#include "models/muse_glimmer/reply.hpp"
 #include "httplib.h"
 #include "nlohmann/json.hpp"
 
@@ -132,6 +133,7 @@ struct Request {
     unsigned max_tokens{};
     bool stream{};
     tools::Turn tools;
+    model::muse_glimmer::Reply glimmer;
     bool reasoning_mode{};
     uint32_t think_end{};
     std::atomic<bool> cancelled{false};
@@ -345,6 +347,8 @@ class Service {
             ++request->model_tokens;
         }
         auto &tools = request->tools;
+        if (!request->glimmer.visible(token, piece))
+            return true;
         if (!request->in_reasoning && tools.hold(token, piece))
             return true;
         bool slow = false;
@@ -1342,7 +1346,8 @@ int run(Model &model, const Options &options) {
                 throw std::invalid_argument("max_tokens is too large");
 
             const auto think_end = model.special_token("</think>");
-            if (effort != "off" && !think_end)
+            auto glimmer = model::muse_glimmer::reply_for(model, effort == "off");
+            if (!glimmer.active() && effort != "off" && !think_end)
                 throw std::runtime_error("model vocabulary is missing </think> token");
 
             auto req = std::make_shared<Request>();
@@ -1351,7 +1356,8 @@ int run(Model &model, const Options &options) {
             req->tokens = std::move(tokens);
             req->max_tokens = static_cast<unsigned>(max_tokens);
             req->stream = stream;
-            req->reasoning_mode = effort != "off";
+            req->glimmer = std::move(glimmer);
+            req->reasoning_mode = !req->glimmer.active() && effort != "off";
             req->in_reasoning = req->reasoning_mode;
             req->think_end = think_end.value_or(std::numeric_limits<uint32_t>::max());
             req->tools.thinking = req->in_reasoning;

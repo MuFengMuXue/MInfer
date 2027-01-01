@@ -64,7 +64,8 @@ struct BoundStep {
 
     attention::Options options(attention::Options defaults) const {
         if (spec.rotary) {
-            defaults.rotation = {spec.rotary, spec.rope_base, defaults.rotation.epsilon, rope_factors};
+            defaults.rotation = {spec.rotary, spec.rope_base, defaults.rotation.epsilon, rope_factors,
+                                 defaults.rotation.interleaved};
             defaults.normalize_value = spec.normalize_value;
             defaults.unit_score = spec.unit_score;
         }
@@ -117,6 +118,8 @@ struct HybridRunner::Card {
     unsigned shard_width;
     size_t scratch_per_token;
     const char *ffn_norm;
+    bool normalize_embedding;
+    float logit_scale;
     int rank;
     hipStream_t stream;
     moe::SharedStream aux{};
@@ -201,7 +204,7 @@ struct HybridRunner::Card {
     }
 
     void scale_embedding(unsigned n, float scale);
-    void update_branch(const BoundStep &step, float *out, unsigned n, const uint16_t *peer);
+    void update_branch(const BoundStep &step, bool ffn, float *out, unsigned n, const uint16_t *peer);
     void project_branch(const BoundStep &step, unsigned n, bool routed, float *out);
     void finish_branch(const BoundStep &step, unsigned n, bool routed, float *out);
     unsigned heads_for(const BoundStep &step) const;

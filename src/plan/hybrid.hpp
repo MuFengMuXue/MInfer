@@ -19,6 +19,8 @@ struct HybridConfig {
     unsigned experts{}, top_k{};
     size_t fused_moe_step = SIZE_MAX;
     float embedding_scale = 1.f;
+    bool normalize_embedding = false;
+    float logit_scale = 1.f;
 };
 
 HybridConfig configure_hybrid(const Architecture &arch, const Metadata &meta, unsigned context,

@@ -1,5 +1,6 @@
 #include "plan/hybrid.hpp"
 #include "models/gemma4/config.hpp"
+#include "models/muse_glimmer/config.hpp"
 #include "models/qwen35/chat.hpp"
 #include "models/qwen4_moe/chat.hpp"
 #include "models/qwen35/config.hpp"
@@ -15,6 +16,7 @@ struct Definition {
 };
 
 constexpr Definition models[] = {
+    {muse_glimmer::architecture, muse_glimmer::chat, muse_glimmer::configure},
     {gemma4::architecture, gemma4::chat, gemma4::configure},
     {q4::architecture, q4::chat, q4::configure},
     {q35::architecture, q35::chat, q35::configure},

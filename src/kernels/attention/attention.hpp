@@ -11,8 +11,11 @@ struct Rotation {
     unsigned dimensions;
     float base, epsilon;
     const float *factors = nullptr; // Optional device divisors, one per rotary pair.
+    bool interleaved = false;
     bool valid(unsigned width, QkNorm norm = QkNorm::rms) const;
 };
+
+hipError_t apply_gate(float *values, const float *gate, unsigned count, hipStream_t stream);
 
 struct Options {
     Rotation rotation;

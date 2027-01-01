@@ -32,6 +32,8 @@ struct LayerSpec {
     bool normalize_value = false, unit_score = false;
     // Parallel dense and routed branches each normalize their TP2 sum before addition.
     bool parallel_ffn = false;
+    bool separate_attention_gate = false;
+    float post_norm_epsilon = 0;
 
     constexpr unsigned read_write() const {
         const unsigned mask = attention == Attention::gdn ? recurrence | conv_history

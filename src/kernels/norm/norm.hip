@@ -13,7 +13,7 @@ __global__ void scale_kernel(float *values, unsigned count, float factor, const 
         values[i] *= device_factor ? *device_factor : factor;
 }
 
-template<bool Scaled>
+template<bool Scaled, bool Weighted = true>
 __global__ void normalize(Groups s, const float *input, const float *weight, float *output, float scale) {
     const unsigned base = blockIdx.x * s.width;
     const unsigned group = blockIdx.x % s.count;
@@ -27,7 +27,7 @@ __global__ void normalize(Groups s, const float *input, const float *weight, flo
         float value = input[base + i] * inv;
         if constexpr (Scaled)
             value *= scale;
-        output[base + i] = value * weight[group * s.width + i];
+        output[base + i] = Weighted ? value * weight[group * s.width + i] : value;
     }
 }
 
@@ -230,6 +230,13 @@ hipError_t scaled_rms_norm(Groups s, unsigned tokens, const float *input, float 
         normalize_decode<2816, true><<<s.count, 704, 0, stream>>>(input, weight, output, s.epsilon, scale);
     else
         normalize<true><<<tokens * s.count, 64, 0, stream>>>(s, input, weight, output, scale);
+    return hipGetLastError();
+}
+
+hipError_t unit_rms_norm(Groups s, unsigned tokens, float *values, hipStream_t stream) {
+    if (!s.valid(tokens) || !values)
+        return hipErrorInvalidValue;
+    normalize<false, false><<<tokens * s.count, 64, 0, stream>>>(s, values, nullptr, values, 1.f);
     return hipGetLastError();
 }
 

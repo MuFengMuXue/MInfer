@@ -28,6 +28,8 @@ hipError_t scale_values(float *values, unsigned count, float factor, const float
 hipError_t scaled_rms_norm(Groups shape, unsigned tokens, const float *input, float scale,
                            const float *weight, float *output, hipStream_t stream);
 
+hipError_t unit_rms_norm(Groups shape, unsigned tokens, float *values, hipStream_t stream);
+
 hipError_t rms_norm(Groups shape, unsigned tokens, const float *input, const float *weight,
                     float *output, hipStream_t stream);
 

@@ -11,6 +11,7 @@ struct GqaWeights {
     const quant::Binding *query{}, *key{}, *value{}, *output{};
     // Only absent when the model explicitly selects attention::QkNorm::none.
     const float *query_norm{}, *key_norm{};
+    const quant::Binding *gate{};
 };
 
 // A mask, when present, must outlive attention and lie outside the free scratch range.

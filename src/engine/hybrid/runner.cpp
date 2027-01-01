@@ -615,7 +615,7 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                 pending_block = {};
                 for (int r = first; r < end; ++r) {
                     check(hipSetDevice(r), r, "select batch update device");
-                    cards[r]->update_branch(cards[r]->bound[si], out_ptr[r], B, nullptr);
+                    cards[r]->update_branch(cards[r]->bound[si], ffn, out_ptr[r], B, nullptr);
                 }
             }
         }
@@ -948,7 +948,7 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                     // reinterpret a buffer of FP32 partials as packed BF16.
                     const bool dense = ffn && spec.ffn == model::FeedForward::dense;
                     const bool publish = !fill && n > 1 && (!dense || dense_peer != DensePeer::off);
-                    bool bf16 = !fill && !spec.parallel_ffn && peer_bf16 && n >= 32 &&
+                    bool bf16 = !fill && !spec.parallel_ffn && !spec.post_norm_epsilon && peer_bf16 && n >= 32 &&
                                 (!dense || dense_peer == DensePeer::bf16);
                     if (bf16 && dense)
                         for (const auto &card : cards)
@@ -1021,7 +1021,7 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                         for (int r : {0, 1}) {
                             check(hipSetDevice(r), r, "select residual device");
                             auto &card = *cards[r];
-                            card.update_branch(card.bound[si], partial[r], n, branch_peer[r]);
+                            card.update_branch(card.bound[si], ffn, partial[r], n, branch_peer[r]);
                         }
                     }
                 }

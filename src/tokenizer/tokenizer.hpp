@@ -14,7 +14,7 @@ class Tokenizer {
     std::vector<std::string> pieces;
     std::vector<uint8_t> reserved;
     const ChatTemplate *format;
-    bool metaspace = false;
+    bool metaspace = false, inkling = false;
     std::optional<uint32_t> bos;
     std::array<uint32_t, 256> fallback{};
 

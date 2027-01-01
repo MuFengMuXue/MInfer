@@ -8,6 +8,17 @@
 #include <string_view>
 
 namespace minfer::attention {
+static __global__ void gate_kernel(float *values, const float *gate, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        values[i] *= 1.f / (1.f + expf(-gate[i]));
+}
+
+hipError_t apply_gate(float *values, const float *gate, unsigned count, hipStream_t stream) {
+    gate_kernel<<<(count + 255) / 256, 256, 0, stream>>>(values, gate, count);
+    return hipGetLastError();
+}
+
 namespace {
 bool unit_prefill_grouped_enabled() {
     static const bool enabled = [] {

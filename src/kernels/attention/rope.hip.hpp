@@ -4,7 +4,7 @@
 
 namespace minfer::attention {
 // Each wave owns one text head. The first half of each rotary pair is
-// separated from the second by dimensions/2 in the channel layout.
+// separated by dimensions/2 unless the checkpoint uses adjacent pairs.
 __device__ inline void rotate(float *x, Rotation rope, unsigned position) {
     const unsigned pairs = rope.dimensions / 2;
     for (unsigned i = threadIdx.x; i < pairs; i += 64) {
@@ -14,9 +14,11 @@ __device__ inline void rotate(float *x, Rotation rope, unsigned position) {
             angle /= rope.factors[i];
         double sn, cs;
         sincos(angle, &sn, &cs);
-        const float a = x[i], b = x[i + pairs];
-        x[i] = a * cs - b * sn;
-        x[i + pairs] = a * sn + b * cs;
+        const unsigned lo = rope.interleaved ? 2 * i : i;
+        const unsigned hi = rope.interleaved ? lo + 1 : i + pairs;
+        const float a = x[lo], b = x[hi];
+        x[lo] = a * cs - b * sn;
+        x[hi] = a * sn + b * cs;
     }
     __syncthreads();
 }

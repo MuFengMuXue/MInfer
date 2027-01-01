@@ -60,6 +60,7 @@ add_library(minfer STATIC
     src/engine/hybrid/qwen4_mtp.hip
 
     src/models/gemma4/model.cpp
+    src/models/muse_glimmer/model.cpp
     src/models/qwen35/model.cpp
     src/models/qwen4_moe/plan.cpp
     src/models/qwen4_moe/weights.cpp
@@ -92,6 +93,17 @@ add_library(minfer STATIC
 )
 target_include_directories(minfer PUBLIC include PRIVATE src)
 target_link_libraries(minfer PRIVATE hip::host)
+
+# Only inkling2 uses Unicode case-sensitive GPT-4o pre-tokenization.
+find_path(PCRE2_INCLUDE_DIR pcre2.h)
+find_library(PCRE2_LIBRARY pcre2-8)
+if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
+    set_property(SOURCE src/tokenizer/tokenizer.cpp APPEND PROPERTY COMPILE_DEFINITIONS MINFER_PCRE2)
+    set_property(SOURCE src/tokenizer/tokenizer.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PCRE2_INCLUDE_DIR}")
+    target_link_libraries(minfer PRIVATE "${PCRE2_LIBRARY}")
+else()
+    message(STATUS "PCRE2 not found, Muse-Glimmer tokenization unavailable")
+endif()
 target_compile_options(minfer PRIVATE -Wall -Wextra -Wpedantic)
 
 function(minfer_executable target)

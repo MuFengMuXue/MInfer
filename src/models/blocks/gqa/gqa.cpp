@@ -41,6 +41,9 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
     auto *key = tmp.take(n * kv);
     // Shared K/V uses the raw projection twice. Only K receives RoPE.
     auto *value = w.value == w.key ? key : tmp.take(n * kv);
+    if (w.gate && (layout != attention::QueryLayout::plain || w.gate->layout.rows != width))
+        throw std::invalid_argument("invalid separate GQA gate");
+    auto *gate = w.gate ? tmp.take(n * width) : nullptr;
     auto *context = tmp.take(n * width);
     attention::Q8 query{tmp.take<int8_t>(n * width), tmp.take<uint16_t>(n * width / 32)};
     float *split = nullptr;
@@ -51,7 +54,11 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
     }
     const std::span<char> workspace = shared_workspace.empty()
         ? std::span<char>{tmp.next, tmp.left} : shared_workspace;
-    if (value == key)
+    if (gate)
+        batch.shared(input, ready, x, {{*w.query, q, "Q projection"}, {*w.key, key, "K projection"},
+                                      {*w.value, value, "V projection"}, {*w.gate, gate, "gate projection"}},
+                     workspace);
+    else if (value == key)
         batch.shared(input, ready, x, {{*w.query, q, "Q projection"}, {*w.key, key, "KV projection"}},
                      workspace);
     else
@@ -67,7 +74,7 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
         const char *e = std::getenv("MINFER_ATTN_DECODE_OUTPUT_QUANT");
         return !e || std::string_view(e) != "0";
     }();
-    const bool fused_decode_output = quant_output_enabled && decode_quant_enabled && n == 1 &&
+    const bool fused_decode_output = !gate && quant_output_enabled && decode_quant_enabled && n == 1 &&
         !peer && !bf16 && attention::quantized_output_supported(options, cache, n) &&
         quant::token_major_projection_supported(*w.output, n) && x.values && x.scales &&
         reinterpret_cast<uintptr_t>(x.values) % 16 == 0 &&
@@ -80,7 +87,7 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
                     "GQA output projection");
         return false;
     }
-    const bool fused_output = quant_output_enabled && n >= 32 &&
+    const bool fused_output = !gate && quant_output_enabled && n >= 32 &&
         attention::quantized_output_supported(options, cache, n) &&
         quant::repacked_supported(*w.output, n) &&
         reinterpret_cast<uintptr_t>(x.values) % alignof(uint4) == 0 &&
@@ -102,6 +109,9 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
     core::check(attention::append(options, cache, mask, position, batch.n, layout, projected,
                                   query, context, batch.stream, {}, position_device, split),
                 batch.rank, "GQA attention");
+    if (gate)
+        core::check(attention::apply_gate(context, gate, n * width, batch.stream), batch.rank,
+                    "attention output gate");
     if (n >= 32 && quant::repacked_supported(*w.output, n) && (bf16 || !peer) && x.values &&
         x.scales) {
         core::check(quant::quantize_repacked(context, x, n, w.output->layout.k, batch.stream),

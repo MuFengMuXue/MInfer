@@ -145,7 +145,7 @@ bool HybridRunner::build_decode_graph(Card &card, int rank, qsa::Selection selec
                 } else {
                     pending_block = nullptr;
                     pending_peer = nullptr;
-                    card.update_branch(bs, pair.partial(rank), 1, nullptr);
+                    card.update_branch(bs, ffn, pair.partial(rank), 1, nullptr);
                 }
             }
         }

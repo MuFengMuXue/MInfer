@@ -3,6 +3,7 @@
 #include "cli/log.hpp"
 #include "cli/options.hpp"
 #include "minfer.hpp"
+#include "models/muse_glimmer/reply.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -183,10 +184,13 @@ public:
         const unsigned limit = unsigned(maximum);
         std::vector<uint32_t> generated;
         const auto end = model_.special_token("<|im_end|>");
+        auto reply = model::muse_glimmer::reply_for(model_, true);
         minfer::GenerateCallbacks callbacks;
         callbacks.token = [&](uint32_t token, std::string_view piece) {
             if (shutdown_requested || (end && token == *end))
                 return false;
+            if (!reply.visible(token, piece))
+                return true;
             generated.push_back(token);
             std::cout << piece;
             return true;

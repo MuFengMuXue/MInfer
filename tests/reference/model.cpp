@@ -2,6 +2,7 @@
 #include "kernels/gemm/matmul.hpp"
 #include "plan/hybrid.hpp"
 #include "models/qwen4_moe/config.hpp"
+#include "models/muse_glimmer/reply.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include <iostream>
 #include <sstream>
@@ -23,6 +24,32 @@ void fails(auto action, std::string_view reason) {
         throw;
     }
     throw std::logic_error("expected failure " + std::string(reason));
+}
+
+void glimmer_layout() {
+    Metadata m;
+    m.strings["general.architecture"] = "muse-glimmer";
+    const auto &arch = architecture(m);
+    auto config = configure_hybrid(arch, m, 8192, 512);
+    require(arch.schema().size() == 731 && config.plan.steps().size() == 52, "Glimmer depth");
+    require(config.normalize_embedding && config.attention.rotation.interleaved &&
+            config.plan.final_logit_cap() == 20.f && config.logit_scale == 0.1961161345243454f,
+            "Glimmer normalization and output");
+    for (const auto &step : config.plan.steps()) {
+        const auto &kv = config.storage.layers.at(step.state_id);
+        require(kv.heads.width == 128 && kv.heads.queries == 16 && kv.heads.kv_heads == 1 &&
+                kv.kv_rows == (step.state_id % 4 == 3 ? 8192u : 2559u), "Glimmer per-rank KV");
+        require(config.attention.rotation.dimensions == 0 &&
+                step.spec.rotary == (kv.heads.window ? 128u : 0u), "Glimmer SWA-only RoPE");
+        require(step.spec.post_norm_epsilon == 1e-8f && step.spec.separate_attention_gate,
+                "Glimmer branch policy");
+    }
+    muse_glimmer::Reply reply(false);
+    require(!reply.visible(1, " to=self") && !reply.visible(200023, "<|message|>") &&
+            !reply.visible(2, "hidden") && !reply.visible(200007, "<|eom|>") &&
+            !reply.visible(200022, "<|start|>") && !reply.visible(3, "assistant to=") &&
+            !reply.visible(4, "user") && !reply.visible(200023, "<|message|>") &&
+            reply.visible(5, "answer"), "Glimmer recipient boundaries");
 }
 
 void qwen38_layout() {
@@ -189,6 +216,7 @@ void tokenizer(const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        glimmer_layout();
         qwen38_layout();
         mtp_layout();
         placement();

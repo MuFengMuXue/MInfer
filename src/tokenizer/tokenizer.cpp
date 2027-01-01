@@ -3,6 +3,11 @@
 
 #include <algorithm>
 #include <queue>
+#ifdef MINFER_PCRE2
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+#include <memory>
+#endif
 
 namespace minfer::model {
 namespace {
@@ -91,7 +96,8 @@ Tokenizer::Tokenizer(const Metadata &m) : format(&chat_template(m)) {
     const auto pre = m.strings.find("tokenizer.ggml.pre");
     const auto model = m.strings.find("tokenizer.ggml.model");
     metaspace = model != m.strings.end() && model->second == "gemma4";
-    if ((!metaspace && (pre == m.strings.end() || (pre->second != "qwen35" && pre->second != "qwen4"))) ||
+    inkling = pre != m.strings.end() && pre->second == "inkling2";
+    if ((!metaspace && !inkling && (pre == m.strings.end() || (pre->second != "qwen35" && pre->second != "qwen4"))) ||
         m.tokens.empty() || m.merges.empty() || !m.arrays.contains("tokenizer.ggml.token_type"))
         throw std::runtime_error("missing or unsupported BPE vocabulary");
     const auto &types = m.arrays.at("tokenizer.ggml.token_type");
@@ -113,13 +119,15 @@ Tokenizer::Tokenizer(const Metadata &m) : format(&chat_template(m)) {
     for (auto type : types)
         reserved.push_back(type != 1 && !(metaspace && type == 6));
     pieces = m.tokens;
-    if (metaspace) {
+    if (metaspace || inkling) {
         if (m.number("tokenizer.ggml.add_bos_token")) {
             const auto id = m.number("tokenizer.ggml.bos_token_id");
             if (id >= types.size() || types[id] != 3)
                 throw std::runtime_error("invalid BOS token");
             bos = uint32_t(id);
         }
+    }
+    if (metaspace) {
         constexpr auto hex = "0123456789ABCDEF";
         for (unsigned i = 0; i < 256; ++i)
             bytes[i] = {'<', '0', 'x', hex[i / 16], hex[i % 16], '>'};
@@ -203,6 +211,15 @@ void Tokenizer::encode_piece(std::vector<uint32_t> &out, std::string_view text) 
         for (size_t i = 0; i < text.size(); ++i)
             parts.push_back({bytes[uint8_t(text[i])], i ? i - 1 : text.size(), i + 1});
     }
+    if (inkling) {
+        std::string whole;
+        for (const auto &part : parts)
+            whole += part.value;
+        if (auto it = ids.find(whole); it != ids.end()) {
+            out.push_back(it->second);
+            return;
+        }
+    }
     std::priority_queue<Pair, std::vector<Pair>, std::greater<>> pending;
     auto queue = [&](size_t left) {
         if (left >= parts.size() || parts[left].next >= parts.size())
@@ -246,6 +263,39 @@ void Tokenizer::encode_piece(std::vector<uint32_t> &out, std::string_view text) 
 }
 
 void Tokenizer::append(std::vector<uint32_t> &out, std::string_view text) const {
+    if (inkling) {
+#ifdef MINFER_PCRE2
+        static const auto pattern = [] {
+            constexpr auto words =
+                R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?)"
+                R"(|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?)"
+                R"(|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+            int error;
+            PCRE2_SIZE offset;
+            auto *code = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(words), PCRE2_ZERO_TERMINATED,
+                                       PCRE2_UTF | PCRE2_UCP, &error, &offset, nullptr);
+            if (!code)
+                throw std::runtime_error("invalid inkling2 pre-tokenizer");
+            return std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)>(code, pcre2_code_free);
+        }();
+        std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> match(
+            pcre2_match_data_create_from_pattern(pattern.get(), nullptr), pcre2_match_data_free);
+        if (!match)
+            throw std::bad_alloc();
+        for (size_t pos = 0; pos < text.size();) {
+            // Validate UTF-8 once. Each subsequent match starts on a scalar boundary.
+            if (pcre2_match(pattern.get(), reinterpret_cast<PCRE2_SPTR>(text.data()), text.size(), pos,
+                            PCRE2_ANCHORED | (pos ? PCRE2_NO_UTF_CHECK : 0), match.get(), nullptr) < 1)
+                throw std::invalid_argument("inkling2 pre-tokenization failed");
+            const auto end = pcre2_get_ovector_pointer(match.get())[1];
+            encode_piece(out, text.substr(pos, end - pos));
+            pos = end;
+        }
+        return;
+#else
+        throw std::runtime_error("inkling2 requires a build with PCRE2");
+#endif
+    }
     auto runes = decode(text);
     if (metaspace) {
         while (!text.empty()) {

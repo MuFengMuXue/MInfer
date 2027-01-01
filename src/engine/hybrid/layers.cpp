@@ -56,6 +56,12 @@ void HybridRunner::Card::bind_plan(const model::ExecutionPlan &plan) {
             bs.gqa = {&b("attn_q"), &b("attn_k"), spec.shared_kv_projection ? &b("attn_k") : &b("attn_v"),
                       &b("attn_output"), b.fp("attn_q_norm"), b.fp("attn_k_norm")};
         }
+        if (spec.separate_attention_gate)
+            bs.gqa.gate = &b("attn_gate");
+        if (spec.post_norm_epsilon) {
+            bs.post_attention = b.fp("post_attention_norm");
+            bs.post_ffn = b.fp("post_ffw_norm");
+        }
         if (spec.frequency_factors)
             bs.rope_factors = root.fp("rope_freqs");
         if (spec.parallel_ffn) {
@@ -140,7 +146,7 @@ bool HybridRunner::Card::attend_row(const BoundStep &step, LayerState state, uns
         if (options.dense_flash && heads.block_key && heads.block_value && !options.split_parts)
             options.split_parts = 8;
         return run_gqa(batch, scratch, options, shape.query_layout, step.gqa, state.kv, pos, input,
-                       ready, out, nullptr, false, {}, nullptr);
+                       ready, out, nullptr, false, {}, device_pos);
     }
     options.dense_flash = false;
     return run_qsa(batch, scratch, options, shape.query_layout, step.gqa, state.kv,
@@ -197,13 +203,20 @@ bool HybridRunner::Card::feed_forward(const BoundStep &step, unsigned n, float *
 }
 
 void HybridRunner::Card::scale_embedding(unsigned n, float scale) {
+    if (normalize_embedding)
+        check(unit_rms_norm(path.shape(), n, path.values(), stream), rank, "embedding RMSNorm");
     if (scale != 1.f)
         check(scale_values(path.values(), n * shape.hidden, scale, nullptr, stream), rank, "scale embeddings");
 }
 
-void HybridRunner::Card::update_branch(const BoundStep &step, float *out, unsigned n, const uint16_t *peer) {
-    if (step.post_attention)
-        check(rms_norm(path.shape(), n, out, step.post_attention, out, stream), rank, "post-attention norm");
+void HybridRunner::Card::update_branch(const BoundStep &step, bool ffn, float *out, unsigned n,
+                                        const uint16_t *peer) {
+    if (const auto *weight = ffn ? step.post_ffn : step.post_attention) {
+        auto groups = path.shape();
+        if (step.spec.post_norm_epsilon)
+            groups.epsilon = step.spec.post_norm_epsilon;
+        check(rms_norm(groups, n, out, weight, out, stream), rank, "branch post-norm");
+    }
     path.update(out, n, peer);
 }
 
@@ -252,6 +265,8 @@ void HybridRunner::Card::output(unsigned start, unsigned count, float cap) {
     auto tmp = scratch;
     Linear{rank, stream, count}.apply(output_weight, normalized, scores,
                                       tmp.activations(count * shape.hidden));
+    if (logit_scale != 1.f)
+        check(scale_values(scores, count * shard_width, logit_scale, nullptr, stream), rank, "scale logits");
     if (cap > 0)
         check(softcap(scores, count * shard_width, cap, stream), rank, "softcap logits");
 }

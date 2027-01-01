@@ -7,7 +7,8 @@ using namespace hybrid_detail;
 HybridRunner::Card::Card(int r, hipStream_t s, const model::ResidentWeights &weights,
                   const model::HybridConfig &config)
     : shape(config.shape), shard_width(shape.shard_width()), scratch_per_token(config.scratch_per_token),
-      ffn_norm(config.ffn_norm), rank(r), stream(s), root{weights.tensors[r], {}},
+      ffn_norm(config.ffn_norm), normalize_embedding(config.normalize_embedding),
+      logit_scale(config.logit_scale), rank(r), stream(s), root{weights.tensors[r], {}},
       attention(config.attention), index(config.index),
       path(r, s, config.plan.residual(), {shape.hidden, shape.streams, attention.rotation.epsilon}) {
     blocks.reserve(shape.layers);
@@ -98,6 +99,7 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
             consider(step.gdn.output);
         } else {
             consider(step.gqa.query);
+            consider(step.gqa.gate);
             consider(step.gqa.key);
             consider(step.gqa.value);
             consider(step.gqa.output);

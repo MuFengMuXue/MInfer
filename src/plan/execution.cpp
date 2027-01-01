@@ -26,6 +26,11 @@ ExecutionPlan::ExecutionPlan(std::span<const LayerSpec> weights, std::span<const
             throw std::invalid_argument("invalid feed-forward policy");
         if (spec.attention == Attention::gdn ? spec.heads != attention::Geometry{} : !spec.heads.valid())
             throw std::invalid_argument("invalid layer attention geometry");
+        if (spec.separate_attention_gate && spec.attention != Attention::gqa)
+            throw std::invalid_argument("separate attention gate requires GQA");
+        if (spec.post_norm_epsilon && (spec.residual != Residual::add || spec.parallel_ffn ||
+                                      !std::isfinite(spec.post_norm_epsilon) || spec.post_norm_epsilon < 0))
+            throw std::invalid_argument("invalid sequential post-norm");
         if (spec.parallel_ffn && (spec.ffn != FeedForward::moe || spec.residual != Residual::add))
             throw std::invalid_argument("parallel FFN requires routed experts and an additive residual");
         if ((spec.rotary && (spec.rotary > spec.heads.width || spec.rotary % 2 ||

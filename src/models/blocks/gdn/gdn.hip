@@ -41,14 +41,10 @@ hipError_t verify(Shape s, Weights w, State state, Snapshots snapshots,
         !qkvz || !ba || !out.conv || !out.core || !out.output_x.values ||
         !out.output_x.scales || !prepared || !(s.epsilon > 0))
         return hipErrorInvalidValue;
-    convolve<0, true><<<channels / width, width, 0, stream>>>(
-        tokens, channels, channels + s.values * width, qkvz, w.conv, state.history, out.conv,
-        snapshots.first.history, snapshots.pitch_floats);
-    if (auto status = hipGetLastError(); status != hipSuccess)
-        return status;
     float *gates = prepared + tokens * 2 * s.keys * width;
-    prepare_scan<<<tokens * s.keys, lanes, 0, stream>>>(
-        s, w, out.conv, ba, prepared, gates, channels);
+    prepare_verify<<<channels / width + 1, tokens * lanes, 0, stream>>>(
+        s, w, qkvz, ba, state.history, snapshots.first.history, snapshots.pitch_floats,
+        out.conv, prepared, gates);
     if (auto status = hipGetLastError(); status != hipSuccess)
         return status;
     update_dual<true><<<s.values * (width / dual_columns), lanes, 0, stream>>>(

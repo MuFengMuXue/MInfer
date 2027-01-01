@@ -5,6 +5,15 @@
 
 namespace minfer::gdn {
 namespace {
+__device__ void prepare_gates(Shape s, Weights w, const float *ba, float *gates,
+                              unsigned token, unsigned h) {
+    const unsigned i = 2 * token * s.values + h;
+    const float alpha = ba[i + s.values] + w.bias[h];
+    const float softplus = alpha > 20.f ? alpha : log1pf(expf(alpha));
+    gates[i] = sigmoid(ba[i]);
+    gates[i + s.values] = expf(w.a[h] * softplus);
+}
+
 // Normalize once per key head, shared by every value column and its sibling heads.
 __global__ void prepare_scan(Shape s, Weights w, const float *conv, const float *ba,
                              float *qk, float *gates, unsigned channels) {
@@ -17,11 +26,59 @@ __global__ void prepare_scan(Shape s, Weights w, const float *conv, const float 
     const unsigned repeat = s.values / s.keys;
     for (unsigned j = threadIdx.x; j < repeat; j += lanes) {
         const unsigned h = key + j * s.keys;
-        const unsigned i = 2 * token * s.values + h;
-        const float alpha = ba[i + s.values] + w.bias[h];
-        const float softplus = alpha > 20.f ? alpha : log1pf(expf(alpha));
-        gates[i] = sigmoid(ba[i]);
-        gates[i + s.values] = expf(w.a[h] * softplus);
+        prepare_gates(s, w, ba, gates, token, h);
+    }
+}
+
+// One block owns a head. Each wave computes one token from immutable QKVZ
+// and the incoming three samples, including the snapshot for that prefix.
+__global__ void prepare_verify(Shape s, Weights w, const float *input, const float *ba,
+                               float *history, float *snapshots, size_t pitch, float *conv,
+                               float *qk, float *gates) {
+    const unsigned head = blockIdx.x, t = threadIdx.x / lanes, lane = threadIdx.x % lanes;
+    // One extra block computes all beta and decay values in parallel with convolution.
+    if (head == 2 * s.keys + s.values) {
+        if (lane < s.values)
+            prepare_gates(s, w, ba, gates, t, lane);
+        return;
+    }
+    const unsigned channels = (2 * s.keys + s.values) * width;
+    const unsigned stride = channels + s.values * width;
+    const bool last = t + 1 == blockDim.x / lanes;
+    float *dst = last ? history : snapshots + t * pitch;
+    float y[2], past[2][3];
+#pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+        const unsigned c = head * width + lane + j * lanes;
+        const auto *f = w.conv + 4 * c;
+        auto sample = [&](unsigned i) {
+            return i < 3 ? history[i * channels + c] : input[(i - 3) * stride + c];
+        };
+        const float h0 = sample(t), h1 = sample(t + 1), h2 = sample(t + 2);
+        const float x = input[t * stride + c];
+        const float sum = f[0] * h0 + f[1] * h1 + f[2] * h2 + f[3] * x;
+        y[j] = sum * sigmoid(sum);
+        past[j][0] = h1;
+        past[j][1] = h2;
+        past[j][2] = x;
+    }
+    // All waves must finish reading history before the final wave replaces it.
+    __syncthreads();
+#pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+        const unsigned c = head * width + lane + j * lanes;
+#pragma unroll
+        for (unsigned i = 0; i < 3; ++i)
+            dst[i * channels + c] = past[j][i];
+    }
+    const unsigned offset = head * width + lane;
+    conv[t * channels + offset] = y[0];
+    conv[t * channels + offset + lanes] = y[1];
+    if (head < 2 * s.keys) {
+        const float inv = inverse_norm(y[0], y[1], s.epsilon);
+        const unsigned i = t * 2 * s.keys * width + offset;
+        qk[i] = y[0] * inv;
+        qk[i + lanes] = y[1] * inv;
     }
 }
 

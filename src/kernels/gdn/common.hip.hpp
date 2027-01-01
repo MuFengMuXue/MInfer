@@ -29,12 +29,16 @@ __device__ float head_sum(float x) {
     return total;
 }
 
-// Each wave handles half a head. Match the lane-zero sums used by head_sum.
+// One wave reduces both halves of a head in the same order as head_sum.
+__device__ float inverse_norm(float a, float b, float epsilon) {
+    const float sum = wave_sum(a * a) + wave_sum(b * b);
+    return rsqrtf(__shfl(sum, 0, lanes) + epsilon);
+}
+
 __device__ void prepare(const float *src, float *dst, float epsilon) {
     const unsigned lane = threadIdx.x;
     const float a = src[lane], b = src[lane + lanes];
-    const float sum = wave_sum(a * a) + wave_sum(b * b);
-    const float inv = rsqrtf(__shfl(sum, 0, lanes) + epsilon);
+    const float inv = inverse_norm(a, b, epsilon);
     dst[lane] = a * inv;
     dst[lane + lanes] = b * inv;
 }

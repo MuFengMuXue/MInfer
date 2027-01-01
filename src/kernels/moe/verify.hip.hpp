@@ -43,7 +43,7 @@ __global__ __launch_bounds__(64) void verify_router_shared(
         const auto *w = reinterpret_cast<const float *>(row < rows
             ? router.payload + row * router.layout.payload_stride : gate.payload);
         float sums[Tile]{};
-#pragma unroll 4
+#pragma unroll 8
         for (unsigned i = lane; i < 2048; i += 64) {
             const float weight = w[i];
 #pragma unroll

@@ -162,12 +162,15 @@ __device__ __forceinline__ void select_routes_top8_device(
         for (unsigned j = 0; j < 4; ++j)
             if (values[j] > best)
                 best = values[j];
-#pragma unroll
-        for (unsigned mask = 32; mask; mask >>= 1) {
-            const float other = __shfl_xor(best, mask);
-            if (other > best)
-                best = other;
-        }
+        // Same XOR 32..1 tree as the shuffle loop, but DPP removes the
+        // per-step shuffle latency; ballots below still pick the lowest ID.
+        best = fmaxf(best, __shfl_xor(best, 32));
+        best = fmaxf(best, __int_as_float(__builtin_amdgcn_ds_swizzle(
+                               __float_as_int(best), 0x401f))); // XOR 16
+        best = fmaxf(best, dpp_source<0x128>(best));
+        best = fmaxf(best, dpp_source<0x124>(best));
+        best = fmaxf(best, dpp_source<0x4e>(best));
+        best = fmaxf(best, dpp_source<0xb1>(best));
         uint64_t match = __ballot(values[0] == best);
         unsigned winner;
         if (match) {

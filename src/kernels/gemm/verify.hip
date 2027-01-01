@@ -15,13 +15,19 @@ template<unsigned N> struct Projections {
 };
 
 // Share each weight load across all tokens. Preserve the eight single-token
-// FMA chains and their reduction order for every output.
+// FMA chains and their reduction order for every output. Three- and four-row
+// verification use one-wave two-row blocks; other widths keep four-row blocks
+// where their larger shared-memory footprint still wins on gfx906.
 template<unsigned Tokens, Type T, unsigned N>
-__global__ __launch_bounds__(128) void verify_kernel(Projections<N> projections, Activations a,
-                                                    const unsigned *ids = nullptr) {
+__global__ __launch_bounds__((Tokens == 3 || Tokens == 4) ? 64 : 128)
+void verify_kernel(Projections<N> projections, Activations a,
+                   const unsigned *ids = nullptr) {
     // Each block belongs to exactly one projection. Keep its output stride
     // independent so Q/K/V and GDN gates need no subsequent split.
-    unsigned start = blockIdx.x * 4;
+    constexpr bool narrow = Tokens == 3 || Tokens == 4;
+    constexpr unsigned rows_per_block = narrow ? 2 : 4;
+    constexpr unsigned threads = narrow ? 64 : 128;
+    unsigned start = blockIdx.x * rows_per_block;
     auto [w, out] = projections.targets[0];
 #pragma unroll
     for (unsigned i = 1; i < N; ++i) {
@@ -32,13 +38,13 @@ __global__ __launch_bounds__(128) void verify_kernel(Projections<N> projections,
         }
     }
     constexpr unsigned blocks = 64;
-    __shared__ float2 terms[Tokens][4][blocks + 8];
+    __shared__ float2 terms[Tokens][rows_per_block][blocks + 8];
     const unsigned tid = threadIdx.x, lane = tid % 64;
     Int8Block weights[2];
     float scales[2];
 #pragma unroll
     for (unsigned i = 0; i < 2; ++i) {
-        unsigned row = start + tid / 64 + i * 2;
+        unsigned row = narrow ? start + i : start + tid / 64 + i * 2;
         if constexpr (Tokens == 1)
             row = ids[row];
         weights[i] = QuantTraits<T>::unpack(w.template load<typename QuantTraits<T>::Packed>(row, lane));
@@ -50,12 +56,15 @@ __global__ __launch_bounds__(128) void verify_kernel(Projections<N> projections,
         const auto x = reinterpret_cast<const Int8Block *>(a.values)[idx];
         const float xs = a.scales[idx];
 #pragma unroll
-        for (unsigned i = 0; i < 2; ++i)
-            terms[t][tid / 64 + i * 2][lane] = make_float2(float(dot32(weights[i], x)), scales[i] * xs);
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned r = narrow ? i : tid / 64 + i * 2;
+            terms[t][r][lane] = make_float2(float(dot32(weights[i], x)), scales[i] * xs);
+        }
     }
     __syncthreads();
-    for (unsigned j = tid; j < Tokens * 32; j += 128) {
-        const unsigned token = j / 32, r = j / 8 % 4, chain = j % 8;
+    for (unsigned j = tid; j < Tokens * rows_per_block * 8; j += threads) {
+        const unsigned token = j / (rows_per_block * 8),
+                       r = j / 8 % rows_per_block, chain = j % 8;
         float sum = 0;
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
@@ -259,8 +268,8 @@ static hipError_t launch_verify(std::initializer_list<MatmulTarget> targets, Act
     }
     switch (tokens) {
     case 2: verify_kernel<2, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
-    case 3: verify_kernel<3, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
-    case 4: verify_kernel<4, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
+    case 3: verify_kernel<3, T><<<rows / 2, 64, 0, stream>>>(projections, a); break;
+    case 4: verify_kernel<4, T><<<rows / 2, 64, 0, stream>>>(projections, a); break;
     case 5: verify_kernel<5, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
     case 6: verify_kernel<6, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;
     case 7: verify_kernel<7, T><<<rows / 4, 128, 0, stream>>>(projections, a); break;

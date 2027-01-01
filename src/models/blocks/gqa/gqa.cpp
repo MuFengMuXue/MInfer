@@ -112,7 +112,8 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
     if (gate)
         core::check(attention::apply_gate(context, gate, n * width, batch.stream), batch.rank,
                     "attention output gate");
-    if (n >= 32 && quant::repacked_supported(*w.output, n) && (bf16 || !peer) && x.values &&
+    const bool scalar_peer = !peer || bf16 || quant::scalar_ffn_workspace(*w.output, n) != 0;
+    if (n >= 32 && quant::repacked_supported(*w.output, n) && scalar_peer && x.values &&
         x.scales) {
         core::check(quant::quantize_repacked(context, x, n, w.output->layout.k, batch.stream),
                     batch.rank, "GQA output quantize");

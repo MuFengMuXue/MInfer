@@ -298,7 +298,8 @@ unsigned scalar_ffn_row_blocks(const QuantLayout &l, unsigned max_tokens) {
         // row groups do not divide; three groups fit exactly.
         if (l.rows == 9984 && l.k == 6656)
             return 3;
-        if (l.rows == 2048 && l.k == 6656)
+        if (((l.rows == 2048 && l.k == 6656) || (l.rows == 6656 && l.k == 9984) ||
+             (l.rows == 6656 && l.k == 2048)))
             return 2;
     }
     return 0;
@@ -328,10 +329,11 @@ bool scalar_ffn_shape(const Binding &w, unsigned max_tokens) {
 
 hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsigned tokens,
                             hipStream_t stream, std::span<char> workspace,
-                            uint16_t *peer = nullptr) {
+                            uint16_t *peer = nullptr, float *peer_f32 = nullptr) {
     const auto &l = w.layout;
     const unsigned rows = unsigned(l.rows), blocks = unsigned(l.k / 32);
-    if (!workspace.data() || workspace.size() < size_t(rows) * l.k * 34 / 32 ||
+    if ((peer && peer_f32) ||
+        !workspace.data() || workspace.size() < size_t(rows) * l.k * 34 / 32 ||
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 ||
         reinterpret_cast<uintptr_t>(x.values) % 64 ||
         reinterpret_cast<uintptr_t>(x.scales) % 8 || !tokens || tokens > 4096 || tokens % 32)
@@ -341,7 +343,7 @@ hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsign
     const repacked::WRow src{w.payload, reinterpret_cast<const uint16_t *>(w.scales),
                              rows, blocks, size_t(l.payload_stride)};
     if (l.type == Type::iq4)
-        repacked::transpose_q8<Type::iq4><<<dim3(blocks / 16, rows / 16), dim3(16, 16), 0, stream>>>(
+        repacked::transpose_q8<Type::iq4><<<dim3((blocks + 15) / 16, rows / 16), dim3(16, 16), 0, stream>>>(
             src, reinterpret_cast<uint4 *>(payload), scales);
     else
         repacked::transpose_q8<Type::q8><<<dim3(blocks / 8, rows / 16), dim3(16, 16), 0, stream>>>(
@@ -351,7 +353,10 @@ hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsign
     const repacked::WRow packed{payload, scales, rows, blocks, 0};
     const unsigned row_blocks = scalar_ffn_row_blocks(l, tokens);
     const dim3 grid(row_blocks, tokens / 32, rows / (256 * row_blocks));
-    if (peer)
+    if (peer_f32)
+        repacked::dense_q8_scalar_peer_f32<true><<<grid, 256, 0, stream>>>(
+            packed, x.values, x.scales, out, tokens, peer_f32);
+    else if (peer)
         repacked::dense_q8_scalar_peer<true><<<grid, 256, 0, stream>>>(
             packed, x.values, x.scales, out, tokens, peer);
     else
@@ -519,12 +524,13 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
     const auto &l = w.layout;
     const auto scalar_bytes = scalar_ffn_workspace(w, tokens);
     if (scalar_bytes && tokens >= 32 && tokens <= 4096 &&
-        tokens % 32 == 0 && (!peer || peer_bf16) && workspace.size() >= scalar_bytes &&
+        tokens % 32 == 0 && workspace.size() >= scalar_bytes &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
         reinterpret_cast<uintptr_t>(x.scales) % 8 == 0) {
         return launch_scalar_ffn(w, x, out, tokens, stream, workspace,
-                                peer_bf16 ? reinterpret_cast<uint16_t *>(peer) : nullptr);
+                                (peer && peer_bf16) ? reinterpret_cast<uint16_t *>(peer) : nullptr,
+                                (peer && !peer_bf16) ? peer : nullptr);
     }
     const bool local = !peer && (l.rows == 4096 || l.rows == 6144);
     const bool mirror = peer && peer_bf16 && l.rows == 2048;

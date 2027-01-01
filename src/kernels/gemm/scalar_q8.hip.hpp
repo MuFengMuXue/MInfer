@@ -15,22 +15,36 @@ __global__ void transpose_q8(WRow w, uint4 *payload, uint16_t *scales) {
     const unsigned group = row & ~63u;
     const unsigned local = row % 64;
     const auto *src = reinterpret_cast<const uint4 *>(w.payload + (row + y) * w.stride);
-    q[y][x] = src[piece + x];
-    if (piece < w.blocks)
-        d[y][x] = w.scales[(row + y) * w.blocks + piece + x];
+    if constexpr (T == Type::iq4) {
+        if (piece + x < w.blocks) {
+            q[y][x] = src[piece + x];
+            d[y][x] = w.scales[(row + y) * w.blocks + piece + x];
+        } else {
+            q[y][x] = make_uint4(0, 0, 0, 0);
+            d[y][x] = 0;
+        }
+    } else {
+        q[y][x] = src[piece + x];
+        if (piece < w.blocks)
+            d[y][x] = w.scales[(row + y) * w.blocks + piece + x];
+    }
     __syncthreads();
     if constexpr (T == Type::iq4) {
         // Expand one complete IQ4_NL block after the transpose. The two
         // int8 halves share the original FP16 scale, with no requantization.
+        const unsigned out_piece = piece + y;
+        if (out_piece >= w.blocks)
+            return;
         const auto v = QuantTraits<T>::unpack(__builtin_bit_cast(Nibbles, q[x][y]));
-        const unsigned i = group * w.blocks * 2 + (piece + y) * 128 + local + x;
+        const unsigned i = group * w.blocks * 2 + out_piece * 128 + local + x;
         payload[i] = make_uint4(v.words[0], v.words[1], v.words[2], v.words[3]);
         payload[i + 64] = make_uint4(v.words[4], v.words[5], v.words[6], v.words[7]);
+        scales[group * w.blocks + out_piece * 64 + local + x] = d[x][y];
     } else {
         payload[group * w.blocks * 2 + (piece + y) * 64 + local + x] = q[x][y];
+        if (piece < w.blocks)
+            scales[group * w.blocks + (piece + y) * 64 + local + x] = d[x][y];
     }
-    if (piece < w.blocks)
-        scales[group * w.blocks + (piece + y) * 64 + local + x] = d[x][y];
 }
 
 __device__ __forceinline__ void q8_scalar_hip(const WRow &w, const int8_t *x, const float *xs,
@@ -180,6 +194,35 @@ __global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer(
         const unsigned i = (token + j) * w.rows + row;
         out[i] = acc[j];
         peer[i] = pack_bf16(acc[j]);
+    }
+}
+
+// Same row-sliced schedule with an FP32 peer inbox for models that cannot
+// exchange BF16 partials across the post-norm boundary.
+template <bool Scheduled>
+__global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer_f32(
+    WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
+    float *__restrict__ out, unsigned tokens, float *__restrict__ peer) {
+    constexpr int T = 32;
+    const unsigned lane = threadIdx.x % 64;
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const unsigned blocks = gridDim.x;
+    const unsigned row = (blockIdx.z * blocks + blockIdx.x) * 256 + wave * 64 + lane;
+    const unsigned token = blockIdx.y * T;
+    float acc[T]{};
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
+    if constexpr (Scheduled)
+        q8_gfx906(w, x, xs, row, token, tokens, acc);
+    else
+#endif
+        q8_scalar_hip(w, x, xs, row, token, tokens, acc);
+
+#pragma unroll
+    for (int j = 0; j < T; j++) {
+        const unsigned i = (token + j) * w.rows + row;
+        out[i] = acc[j];
+        peer[i] = acc[j];
     }
 }
 } // namespace minfer::quant::repacked

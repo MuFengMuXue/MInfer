@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/reduction.hip.hpp"
 #include "kernels/residual/residual.hip.hpp"
 
 namespace minfer::residual {
@@ -11,7 +12,9 @@ __global__ __launch_bounds__(256) void verify_down(
     const char *payload, size_t stride, const uint16_t *scales,
     quant::Activations x, float *out) {
     using Traits = quant::QuantTraits<T>;
-    __shared__ float2 terms[Tokens][256];
+    // Offset adjacent tokens by one eight-lane group so the reducers
+    // do not all read the same LDS banks.
+    __shared__ float2 terms[Tokens][256 + 8];
     const unsigned row = blockIdx.x, b = threadIdx.x;
     const auto w = Traits::unpack(
         reinterpret_cast<const typename Traits::Packed *>(payload + row * stride)[b]);
@@ -31,9 +34,7 @@ __global__ __launch_bounds__(256) void verify_down(
             const auto term = terms[t][lane + i * 8];
             sum += term.x * term.y;
         }
-#pragma unroll
-        for (int offset = 4; offset; offset /= 2)
-            sum += __shfl_down(sum, offset, 8);
+        sum = sum8_first(sum);
         if (!lane)
             out[t * gridDim.x + row] = sum;
     }
@@ -72,15 +73,7 @@ __global__ __launch_bounds__(1024) void verify_up(
         // Folding this product into the first shuffle sum can change rounding.
         float sum = 0;
         sum += quant::dot32(w, low[t][lane]) * (ws * xs[t][lane]);
-        if constexpr (T == quant::Type::iq4) {
-            sum += up_dpp<0x104>(sum);
-            sum += up_dpp<0x102>(sum);
-            sum += up_dpp<0x101>(sum);
-        } else {
-#pragma unroll
-            for (int offset = 4; offset; offset /= 2)
-                sum += __shfl_down(sum, offset, 8);
-        }
+        sum = sum8_first(sum);
         if (!lane)
             gate[t][g][d] = sum;
     }

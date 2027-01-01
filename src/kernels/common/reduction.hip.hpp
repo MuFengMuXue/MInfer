@@ -8,6 +8,15 @@ __device__ __forceinline__ float dpp_source(float x) {
     return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), Control, 15, 15, true));
 }
 
+// Aligned groups of eight. Only lane zero in each group consumes the
+// result. The three row shifts preserve the 4, 2, 1 shuffle-down tree.
+__device__ __forceinline__ float sum8_first(float x) {
+    x += dpp_source<0x104>(x);
+    x += dpp_source<0x102>(x);
+    x += dpp_source<0x101>(x);
+    return x;
+}
+
 // One wave per independent reduction on gfx906. The lane order is the same
 // as XOR 32, 16, 8, 4, 2, 1; DPP and swizzle avoid the extra LDS bpermutes.
 __device__ inline float wave_sum(float x) {

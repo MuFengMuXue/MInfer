@@ -109,16 +109,13 @@ __global__ __launch_bounds__(1024) void normalize_project(
     for (unsigned j = 0; j < 4; ++j) {
         const unsigned block = lane + j * 16;
         const float factor = quant::fp16(ws[j]) * scale[block];
-        const int term = quant::dot32(packed[j], data[block]);
-#pragma unroll
-        for (unsigned k = 0; k < 2; ++k) {
-            const unsigned src = lane % 8 + k * 8;
-            sum = __fmaf_rn(float(__shfl(term, src, 16)), __shfl(factor, src, 16), sum);
-        }
+        const float term = float(quant::dot32(packed[j], data[block]));
+        // Only the low eight lanes feed the final reduction. They already
+        // own the first term and can read their partner by a row shift.
+        sum = __fmaf_rn(term, factor, sum);
+        sum = __fmaf_rn(dpp_source<0x108>(term), dpp_source<0x108>(factor), sum);
     }
-#pragma unroll
-    for (int offset = 4; offset; offset /= 2)
-        sum += __shfl_down(sum, offset, 8);
+    sum = sum8_first(sum);
     if (lane == 0)
         output[row] = sum;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/reduction.hip.hpp"
 #include "kernels/gemm/matmul.hpp"
 #include "kernels/common/bf16.hip.hpp"
 #include "kernels/quant/dot.hip.hpp"
@@ -100,9 +101,7 @@ __device__ __forceinline__ float down_row_256(const quant::Binding &w, quant::Ac
         sum = __fadd_rn(sum, 0.f);
         sum = __fadd_rn(sum, 0.f);
     }
-#pragma unroll
-    for (int offset = 4; offset; offset /= 2)
-        sum += __shfl_down(sum, offset, 8);
+    sum = sum8_first(sum);
     return sum;
 }
 

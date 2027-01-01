@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/reduction.hip.hpp"
 #include "kernels/moe/decode_gate_up.hip.hpp"
 
 namespace minfer::moe {
@@ -86,11 +87,8 @@ __global__ __launch_bounds__(64) void verify_router_shared(
             gate_sum = __fmaf_rn(term.x, term.z, gate_sum);
             up_sum = __fmaf_rn(term.y, term.w, up_sum);
         }
-#pragma unroll
-        for (int offset = 4; offset; offset /= 2) {
-            gate_sum += __shfl_down(gate_sum, offset, 8);
-            up_sum += __shfl_down(up_sum, offset, 8);
-        }
+        gate_sum = sum8_first(gate_sum);
+        up_sum = sum8_first(up_sum);
         if (!chain)
             shared[(first + j) * rows + row] =
                 quant::swiglu_policy_value(gate_sum, up_sum, false, 0, 0);

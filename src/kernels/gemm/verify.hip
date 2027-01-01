@@ -1,3 +1,4 @@
+#include "kernels/common/reduction.hip.hpp"
 #include "kernels/gemm/verify.hpp"
 #include "kernels/gemm/matrix.hip.hpp"
 #include <cfloat>
@@ -61,7 +62,7 @@ __global__ __launch_bounds__(128) void verify_kernel(Projections<N> projections,
             const float2 term = terms[token][r][chain + i * 8];
             sum = __fmaf_rn(term.x, term.y, sum);
         }
-        sum = reduce<8>(sum);
+        sum = sum8_first(sum);
         if (!chain) {
             unsigned row = start + r;
             if constexpr (Tokens == 1)
@@ -173,7 +174,7 @@ template <Type T> __global__ void project_draft(Matrix w, Activations x, float *
             const auto term = terms[1 + stream][chain + i * 8];
             sum = __fmaf_rn(term.x, term.y, sum);
         }
-        sum = reduce<8>(sum);
+        sum = sum8_first(sum);
         if (!chain)
             out[(4 * t + stream) * w.rows + row] = sum;
     }

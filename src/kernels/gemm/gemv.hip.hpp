@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/reduction.hip.hpp"
 #include "kernels/gemm/matrix.hip.hpp"
 
 namespace minfer::quant {
@@ -68,7 +69,7 @@ __global__ __launch_bounds__(128) void shared_matmul_kernel(
         const float scale = fp16(scales[size_t(local) * blocks + b]) * xscales[b];
         sum += dot32(values, xb[b]) * scale;
     }
-    sum = reduce<8>(sum);
+    sum = sum8_first(sum);
     if (lane == 0)
         output[local] = sum;
 }
@@ -150,7 +151,7 @@ __global__ void gemv_iq4_pairs(Activations x, SharedMatmulTarget t0, SharedMatmu
         sum += dot * scale;
         sum += other * other_scale;
     }
-    sum = reduce<8>(sum);
+    sum = sum8_first(sum);
     if (!lane)
         target.output[local] = sum;
 }
@@ -243,7 +244,7 @@ __global__ __launch_bounds__(128) void shared_matmul_pairs_q8(
             const auto pair = pairs[owner][chain + 8 * i];
             sum = __fmaf_rn(pair.x, pair.y, sum);
         }
-        sum = reduce<8>(sum);
+        sum = sum8_first(sum);
         if (chain == 0)
             output[local + owner] = sum;
     }
@@ -302,9 +303,7 @@ __global__ __launch_bounds__(RowsPerBlock * 64) void shared_matmul_helper_kernel
                 const float scale = fp16(wsc[owner_row][b]) * sxs[b];
                 sum = __fmaf_rn(float(terms[owner_row][b]), scale, sum);
             }
-#pragma unroll
-            for (int offset = 4; offset; offset /= 2)
-                sum += __shfl_down(sum, offset, 8);
+            sum = sum8_first(sum);
             if (chain == 0)
                 ooutput[olocal] = sum;
         }
@@ -344,7 +343,7 @@ __global__ __launch_bounds__(64) void gemv_wave(Matrix w, Activations x, float *
             sum += terms[chain][t ^ chain] * scale;
         }
     }
-    sum = reduce<8>(sum);
+    sum = sum8_first(sum);
     if (tid == 0)
         output[row] = sum;
 }
@@ -390,9 +389,7 @@ __global__ __launch_bounds__(256) void gemv_wave_rows(Matrix w, Activations x, f
                 const unsigned bb = ch + 8 * tt;
                 sum += terms[r][ch][tt ^ ch] * (fp16(wsc[r][bb]) * xsc[bb]);
             }
-#pragma unroll
-            for (int offset = 4; offset; offset /= 2)
-                sum += __shfl_down(sum, offset, 8);
+            sum = sum8_first(sum);
             if (ch == 0)
                 output[begin + r] = sum;
         }
@@ -421,7 +418,7 @@ __global__ __launch_bounds__(256) void gemv_wave_pairs(Matrix w, Activations x, 
             const auto pair = operands[b + 8 * i];
             sum += pair.x * pair.y;
         }
-        sum = reduce<8>(sum);
+        sum = sum8_first(sum);
         if (!b)
             output[row] = sum;
     }

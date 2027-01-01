@@ -176,7 +176,9 @@ if(BUILD_TESTING)
     if(MINFER_TEST_MI50)
         add_test(NAME quant-mi50 COMMAND test-matmul --mi50)
         add_test(NAME gdn-fp16-dot2 COMMAND test-matmul --verify-gdn-dot2)
-        set_tests_properties(quant-mi50 gdn-fp16-dot2 PROPERTIES RUN_SERIAL TRUE TIMEOUT 300 LABELS mi50)
+        add_test(NAME iq4-scalar-prefill COMMAND test-matmul --verify-scalar)
+        set_tests_properties(quant-mi50 gdn-fp16-dot2 iq4-scalar-prefill
+            PROPERTIES RUN_SERIAL TRUE TIMEOUT 300 LABELS mi50)
     endif()
 
     minfer_executable(test-quant tests/reference/quant.cpp)

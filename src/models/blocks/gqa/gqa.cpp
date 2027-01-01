@@ -19,7 +19,8 @@ quant::Activations workspace(Scratch &tmp, unsigned n, size_t hidden, size_t wid
 bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::QueryLayout layout,
              const GqaWeights &w, attention::Cache cache, unsigned position,
              const float *input, quant::Activations ready, float *output,
-             float *peer, bool bf16, attention::Mask mask, const unsigned *position_device) {
+             float *peer, bool bf16, attention::Mask mask, const unsigned *position_device,
+             std::span<char> shared_workspace) {
     for (const auto *matrix : {w.query, w.key, w.value, w.output}) {
         if (!matrix || !matrix->payload ||
             (matrix->layout.scale != quant::Scale::none && !matrix->scales))
@@ -48,7 +49,8 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
         if (bytes <= tmp.left)
             split = tmp.take<float>(count);
     }
-    const std::span<char> workspace{tmp.next, tmp.left};
+    const std::span<char> workspace = shared_workspace.empty()
+        ? std::span<char>{tmp.next, tmp.left} : shared_workspace;
     if (value == key)
         batch.shared(input, ready, x, {{*w.query, q, "Q projection"}, {*w.key, key, "KV projection"}},
                      workspace);
@@ -91,14 +93,24 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
         core::check(attention::append(options, cache, mask, position, batch.n, layout, projected,
                                       query, context, batch.stream, x, position_device, split),
                     batch.rank, "GQA attention");
+        const bool use_workspace = bf16 || !shared_workspace.empty();
         core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16,
-                                          bf16 ? workspace : std::span<char>{}),
+                                          use_workspace ? workspace : std::span<char>{}),
                     batch.rank, "GQA output projection");
         return peer != nullptr;
     }
     core::check(attention::append(options, cache, mask, position, batch.n, layout, projected,
                                   query, context, batch.stream, {}, position_device, split),
                 batch.rank, "GQA attention");
+    if (n >= 32 && quant::repacked_supported(*w.output, n) && (bf16 || !peer) && x.values &&
+        x.scales) {
+        core::check(quant::quantize_repacked(context, x, n, w.output->layout.k, batch.stream),
+                    batch.rank, "GQA output quantize");
+        core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16,
+                                           workspace),
+                    batch.rank, "GQA output projection");
+        return peer != nullptr;
+    }
     return batch.apply(*w.output, context, output, x, peer, bf16);
 }
 

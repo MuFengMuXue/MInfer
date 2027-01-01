@@ -268,11 +268,14 @@ void launch_repacked(const Binding &w, const Activations &x, float *out, float *
 
 // Each workgroup covers 256 rows. The 27B matrices require smaller
 // cache slices so that both 8704 and 5120 rows are covered exactly.
+// IQ4_NL GDN/GQA projections reuse the same prefill path and scratch space.
 unsigned scalar_ffn_row_blocks(const QuantLayout &l, unsigned max_tokens) {
     if ((l.rows == 6144 && l.k == 4096) || (l.rows == 4096 && l.k == 6144))
         return repacked::local_q8_row_blocks;
     if (max_tokens >= 512 &&
-        ((l.rows == 8704 && l.k == 5120) || (l.rows == 5120 && l.k == 8704)))
+        ((l.rows == 8704 && l.k == 5120) || (l.rows == 5120 && l.k == 8704) ||
+         (l.rows == 8192 && l.k == 5120) || (l.rows == 6144 && l.k == 5120) ||
+         (l.rows == 512 && l.k == 5120) || (l.rows == 5120 && l.k == 3072)))
         return 2;
     return 0;
 }
@@ -486,13 +489,14 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
     // Restrict the path to measured local and BF16 peer shapes.
     const auto &l = w.layout;
     const auto scalar_bytes = scalar_ffn_workspace(w, tokens);
-    if (scalar_bytes && l.rows < l.k && tokens >= 32 && tokens <= 4096 &&
+    if (scalar_bytes && tokens >= 32 && tokens <= 4096 &&
         tokens % 32 == 0 && (!peer || peer_bf16) && workspace.size() >= scalar_bytes &&
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
-        reinterpret_cast<uintptr_t>(x.scales) % 8 == 0)
+        reinterpret_cast<uintptr_t>(x.scales) % 8 == 0) {
         return launch_scalar_ffn(w, x, out, tokens, stream, workspace,
                                 peer_bf16 ? reinterpret_cast<uint16_t *>(peer) : nullptr);
+    }
     const bool local = !peer && (l.rows == 4096 || l.rows == 6144);
     const bool mirror = peer && peer_bf16 && l.rows == 2048;
     if ((local || mirror) && l.type == Type::q8 && (tokens == 2048 || tokens == 4096) &&

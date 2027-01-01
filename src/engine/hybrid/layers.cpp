@@ -117,7 +117,7 @@ bool HybridRunner::Card::recurrent(const BoundStep &step, gdn::State state, unsi
     const gdn::Shape local{shape.key_heads / 2, shape.value_heads / 2, path.shape().epsilon,
                            shape.gdn_gate};
     return run_gdn({rank, stream, n}, scratch, local, step.gdn, state, gdn_scan, path.input(),
-                   path.ready_input(), out, peer, bf16);
+                   path.ready_input(), out, peer, bf16, {scalar_workspace, scalar_workspace_bytes});
 }
 
 bool HybridRunner::Card::recurrent_row(const BoundStep &step, gdn::State state,
@@ -174,7 +174,8 @@ bool HybridRunner::Card::attend(const BoundStep &step, LayerState state, unsigne
             !options.split_parts)
             options.split_parts = 8;
         return run_gqa(batch, scratch, options, shape.query_layout, step.gqa, state.kv, pos,
-                       path.input(), path.ready_input(), out, peer, bf16, {}, position);
+                       path.input(), path.ready_input(), out, peer, bf16, {}, position,
+                       {scalar_workspace, scalar_workspace_bytes});
     }
     // A short QSA prefix can be unmasked. Keep its original dispatch.
     options.dense_flash = false;

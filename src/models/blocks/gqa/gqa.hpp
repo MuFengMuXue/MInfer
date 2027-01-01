@@ -19,6 +19,7 @@ bool run_gqa(Linear batch, Scratch tmp, attention::Options options, attention::Q
              const GqaWeights &weights, attention::Cache cache, unsigned position,
              const float *input, quant::Activations ready, float *output,
              float *peer = nullptr, bool bf16 = false, attention::Mask mask = {},
-             const unsigned *position_device = nullptr);
+             const unsigned *position_device = nullptr,
+             std::span<char> shared_workspace = {});
 
 } // namespace minfer::engine

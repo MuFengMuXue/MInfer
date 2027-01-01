@@ -83,14 +83,28 @@ void HybridRunner::Card::allocate(unsigned tokens, unsigned capacity, bool fuse_
     path.allocate(scratch, tokens, fuse_norm, tokens >= 256 && enabled("MINFER_HC_UP_MIXED", true));
     scores = scratch.take(rows * shard_width);
     size_t scalar_bytes = 0;
-    for (const auto &step : bound) {
-        if (step.spec.ffn != model::FeedForward::dense)
-            continue;
-        for (const auto *w : {&step.dense.gate, &step.dense.up, &step.dense.down})
+    const auto consider = [&](const quant::Binding *w) {
+        if (w)
             scalar_bytes = std::max(scalar_bytes, quant::scalar_ffn_workspace(*w, tokens));
+    };
+    for (const auto &step : bound) {
+        if (step.spec.ffn == model::FeedForward::dense) {
+            consider(&step.dense.gate);
+            consider(&step.dense.up);
+            consider(&step.dense.down);
+        }
+        if (step.spec.attention == model::Attention::gdn) {
+            consider(step.gdn.qkv_gate);
+            consider(step.gdn.output);
+        } else {
+            consider(step.gqa.query);
+            consider(step.gqa.key);
+            consider(step.gqa.value);
+            consider(step.gqa.output);
+        }
     }
     if (scalar_bytes) {
-        check(hipMalloc(&scalar_workspace, scalar_bytes), rank, "allocate scalar FFN workspace");
+        check(hipMalloc(&scalar_workspace, scalar_bytes), rank, "allocate scalar GEMM workspace");
         scalar_workspace_bytes = scalar_bytes;
         allocated += scalar_bytes;
     }

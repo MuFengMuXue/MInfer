@@ -78,8 +78,28 @@ void Linear::shared(const float *input, quant::Activations ready, quant::Activat
                 check(quant::matmul(t.weight, qx, t.output, n, stream), rank, t.name);
             return;
         }
+        // Mixed stacks may contain one repacked IQ4_NL target and FP16
+        // targets. Run the repacked targets before apply() reuses x.
+        bool quantized = false;
+        for (const auto &t : targets) {
+            if (!quant::repacked_supported(t.weight, n) || n < 32)
+                continue;
+            quant::Activations rx = ready;
+            if (!rx.values) {
+                if (!quantized) {
+                    check(quant::quantize_repacked(input, x, n, width, stream), rank,
+                          "quantize shared input");
+                    quantized = true;
+                }
+                rx = x;
+            }
+            check(quant::matmul_repacked(t.weight, rx, t.output, n, stream, nullptr, false,
+                                         workspace),
+                  rank, t.name);
+        }
         for (const auto &t : targets)
-            apply(t.weight, input, t.output, x);
+            if (!quant::repacked_supported(t.weight, n) || n < 32)
+                apply(t.weight, input, t.output, x);
         return;
     }
     if (!ready.values) {

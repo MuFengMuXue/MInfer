@@ -152,17 +152,21 @@ void check_dispatch() {
             throw std::runtime_error("scalar FFN workspace mismatch");
     }
     constexpr size_t large_bytes = size_t{8704} * 5120 * 34 / 32;
-    for (unsigned k : {5120u, 8704u}) {
-        const unsigned rows = k == 5120 ? 8704 : 5120;
-        for (auto type : {Type::iq4, Type::q8}) {
-            const Binding w{layout(type, k, rows, RowPolicy::automatic)};
-            const bool active = type == Type::iq4 ? iq4_bytes != 0 : q8_bytes != 0;
-            if (scalar_ffn_workspace(w, 511) ||
-                scalar_ffn_workspace(w, 512) != (active ? large_bytes : 0) ||
-                scalar_ffn_workspace({layout(type, k, rows - 256, RowPolicy::automatic)}, 4096))
-                throw std::runtime_error("27B scalar FFN workspace mismatch");
-        }
+    const auto check_27b = [&](Type type, unsigned rows, unsigned k) {
+        const Binding w{layout(type, k, rows, RowPolicy::automatic)};
+        const bool active = type == Type::iq4 ? iq4_bytes != 0 : q8_bytes != 0;
+        const size_t expected = active ? size_t(rows) * k * 34 / 32 : 0;
+        if (scalar_ffn_workspace(w, 511) || scalar_ffn_workspace(w, 512) != expected ||
+            scalar_ffn_workspace({layout(type, k, rows - 256, RowPolicy::automatic)}, 4096))
+            throw std::runtime_error("27B scalar workspace mismatch");
+    };
+    for (auto type : {Type::iq4, Type::q8}) {
+        check_27b(type, 8704, 5120);
+        check_27b(type, 5120, 8704);
     }
+    for (auto [rows, k] : {std::pair{8192u, 5120u}, std::pair{6144u, 5120u},
+                           std::pair{512u, 5120u}, std::pair{5120u, 3072u}})
+        check_27b(Type::iq4, rows, k);
     auto expect = [](Type type, unsigned rows, unsigned k, unsigned stride, unsigned limit) {
         const auto l = layout(type, k, rows, RowPolicy::automatic);
         if (l.payload_stride != stride || narrow_columns(l, limit) != 2 ||
@@ -253,6 +257,58 @@ void check_gdn_dot2(unsigned n) {
         max_error = std::max(max_error, std::abs(y[i] - sum));
     }
     std::cout << "GDN tokens=" << n << " max_abs_error=" << max_error << "\n";
+}
+
+// Compare the scalar projection path with the regular IQ4_NL kernel for
+// local and BF16 peer shapes, including the mixed GDN projection widths.
+void check_iq4_scalar_prefill(unsigned rows, unsigned k, unsigned tokens, bool peer) {
+    Sample s(Type::iq4, rows, k, tokens, RowPolicy::automatic);
+    const size_t cells = size_t(tokens) * rows;
+    const size_t bytes = size_t(rows) * k * 34 / 32;
+    Buffer<char> data(s.packed.size()), scratch(bytes);
+    Buffer<float> input(s.x.size()), scales(s.scales.size()), output(cells);
+    Buffer<int8_t> values(s.x.size());
+    Buffer<uint16_t> peer_out(peer ? cells : 1);
+    data.upload(s.packed);
+    input.upload(s.x);
+    const Binding w{s.l, data.ptr, data.ptr + s.l.scale_offset};
+    const Activations x{values.ptr, scales.ptr};
+    check(quantize_repacked(input.ptr, x, tokens, k, nullptr));
+    std::vector<float> reference;
+    std::vector<uint16_t> reference_peer;
+    auto project = [&](size_t capacity, std::vector<float> &out, std::vector<uint16_t> &pb) {
+        check(hipMemset(output.ptr, 0xff, cells * sizeof(float)));
+        if (peer)
+            check(hipMemset(peer_out.ptr, 0xff, cells * sizeof(uint16_t)));
+        check(matmul_repacked(
+            w, x, output.ptr, tokens, nullptr,
+            peer ? reinterpret_cast<float *>(peer_out.ptr) : nullptr, peer,
+            {scratch.ptr, capacity}));
+        out = output.read(cells);
+        if (peer)
+            pb = peer_out.read(cells);
+    };
+    project(0, reference, reference_peer);
+    s.verify(reference);
+    std::vector<float> actual;
+    std::vector<uint16_t> actual_peer;
+    project(bytes, actual, actual_peer);
+    if (std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)))
+        throw std::runtime_error("IQ4 scalar projection mismatch for " + std::to_string(rows) +
+                                 "x" + std::to_string(k) + " tokens=" + std::to_string(tokens));
+    if (peer && actual_peer != reference_peer)
+        throw std::runtime_error("IQ4 scalar peer mismatch for " + std::to_string(rows) + "x" +
+                                 std::to_string(k));
+}
+
+void check_iq4_prefill() {
+    for (auto [rows, k, peer] : {std::tuple{8704u, 5120u, false},
+                                 std::tuple{5120u, 8704u, true},
+                                 std::tuple{8192u, 5120u, false},
+                                 std::tuple{6144u, 5120u, false},
+                                 std::tuple{512u, 5120u, false},
+                                 std::tuple{5120u, 3072u, true}})
+        check_iq4_scalar_prefill(rows, k, 512, peer);
 }
 
 // Compare complete projections against the regular LDS kernel, including
@@ -915,14 +971,21 @@ int main(int argc, char **argv) {
                 check_verify_q8(rows);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-scalar") {
+            core::inspect_devices(0);
+            check(hipSetDevice(0));
+            check_iq4_prefill();
+            return 0;
+        }
         if (argc != 2 || std::string_view(argv[1]) != "--mi50")
-            throw std::invalid_argument("expected --mi50, --verify-q8 or --verify-hc");
+            throw std::invalid_argument("expected --mi50, --verify-q8, --verify-scalar or --verify-hc");
         core::inspect_devices(0);
         for (int id : {0, 1}) {
             check(hipSetDevice(id));
             for (unsigned rows : {4096u, 6144u})
                 for (unsigned tokens : {2048u, 4096u})
                     check_q8_prefill(rows, tokens);
+            check_iq4_prefill();
             for (auto type : {Type::iq4, Type::q8}) {
                 for (unsigned n : {1u, 2u, 5u})
                     bench(id, type, 131, 2080, n);

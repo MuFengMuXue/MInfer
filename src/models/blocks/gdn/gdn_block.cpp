@@ -35,7 +35,8 @@ bool gdn_decode_project_enabled() {
 
 bool finish_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
                 gdn::State state, gdn::Scan scan, const float *qkvz, const float *ba,
-                float *gated, quant::Activations x, float *output, float *peer, bool bf16) {
+                float *gated, quant::Activations x, float *output, float *peer, bool bf16,
+                std::span<char> shared_workspace = {}) {
     const size_t n = batch.n;
     const size_t width = size_t(shape.values) * shape.width;
     const size_t channels = 2 * size_t(shape.keys) * shape.width + width;
@@ -52,15 +53,17 @@ bool finish_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w
     if (fused_output && output_quant_enabled) {
         // The recurrence scratch is free after apply on this stream. The
         // quantized output x was allocated before this region.
-        const std::span<char> workspace{tmp.next, tmp.left};
+        const std::span<char> workspace = shared_workspace.empty()
+            ? std::span<char>{tmp.next, tmp.left} : shared_workspace;
         gdn::Outputs outputs{tmp.take(n * channels), tmp.take(n * width), gated, x};
         if (const auto count = scan.floats(shape, batch.n))
             scan.scratch = tmp.take(count);
         core::check(gdn::apply(shape, w.recurrence, state, qkvz, ba, outputs, n, batch.stream,
                                scan),
                     batch.rank, "GDN recurrence");
+        const bool use_workspace = bf16 || !shared_workspace.empty();
         core::check(quant::matmul_repacked(*w.output, x, output, n, batch.stream, peer, bf16,
-                                          bf16 ? workspace : std::span<char>{}),
+                                          use_workspace ? workspace : std::span<char>{}),
                     batch.rank, "GDN output projection");
         return peer != nullptr;
     }
@@ -135,7 +138,7 @@ void GdnVerify::finish(unsigned row, Linear batch, gdn::Shape shape, const GdnWe
 
 bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
              gdn::State state, gdn::Scan scan, const float *input, quant::Activations ready,
-             float *output, float *peer, bool bf16) {
+             float *output, float *peer, bool bf16, std::span<char> shared_workspace) {
     const size_t n = batch.n;
     const size_t width = size_t(shape.values) * shape.width;
     const size_t channels = 2 * size_t(shape.keys) * shape.width + width;
@@ -146,9 +149,12 @@ bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &w,
     auto *ba = tmp.take(n * 2 * shape.values);
     auto *gated = tmp.take(n * width);
     auto x = workspace(tmp, batch.n, w.qkv_gate->layout.k, width, *w.output);
+    const std::span<char> shared = shared_workspace.empty()
+        ? std::span<char>{tmp.next, tmp.left} : shared_workspace;
     batch.shared(input, ready, x, {{*w.qkv_gate, qkvz, "GDN QKVZ projection"},
-                                   {*w.beta_alpha, ba, "GDN beta/alpha projection"}}, {tmp.next, tmp.left});
-    return finish_gdn(batch, tmp, shape, w, state, scan, qkvz, ba, gated, x, output, peer, bf16);
+                                   {*w.beta_alpha, ba, "GDN beta/alpha projection"}}, shared);
+    return finish_gdn(batch, tmp, shape, w, state, scan, qkvz, ba, gated, x, output, peer, bf16,
+                      shared_workspace);
 }
 
 

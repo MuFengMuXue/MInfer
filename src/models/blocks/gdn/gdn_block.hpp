@@ -27,6 +27,7 @@ struct GdnVerify {
 
 bool run_gdn(Linear batch, Scratch tmp, gdn::Shape shape, const GdnWeights &weights,
              gdn::State state, gdn::Scan scan, const float *input, quant::Activations ready,
-             float *output, float *peer = nullptr, bool bf16 = false);
+             float *output, float *peer = nullptr, bool bf16 = false,
+             std::span<char> shared_workspace = {});
 
 } // namespace minfer::engine

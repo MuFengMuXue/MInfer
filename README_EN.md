@@ -39,7 +39,7 @@ Set `MINFER_GDN_SCAN_FMA=1` before launch to enable serial FMA for eligible Qwen
 
 ### IQ4_NL dense FFN
 
-Qwen3.5-9B and Qwen3.8-27B use the SGPR FFN by default for TP2 IQ4_NL prefill chunks of 512–4096 tokens divisible by 32. Each GPU reuses 25.5 MiB and 45.16 MiB of scratch space, respectively, to expand weights during transposition. The decode layout stays unchanged. Set `MINFER_IQ4_FFN_SCALAR=0` to disable this path. Q8 uses a separate `MINFER_Q8_FFN_SCALAR` switch and also starts at 512 tokens on 27B.
+Qwen3.5-9B and Qwen3.8-27B use the SGPR FFN by default for TP2 IQ4_NL prefill chunks of 512–4096 tokens divisible by 32. Each GPU reuses 25.5 MiB and 45.16 MiB of scratch space, respectively, to expand weights during transposition. The decode layout stays unchanged. Qwen3.8-27B also routes its IQ4_NL GDN/GQA projections through the same SGPR path and reuses the same scratch space for matching prefill chunks. Set `MINFER_IQ4_FFN_SCALAR=0` to disable the IQ4_NL scalar prefill path. Q8 uses a separate `MINFER_Q8_FFN_SCALAR` switch and also starts at 512 tokens on 27B.
 
 ## Benchmarks
 

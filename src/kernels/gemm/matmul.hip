@@ -141,6 +141,14 @@ bool q8_halves_enabled() {
     return enabled;
 }
 
+bool iq4_pairs_stage_enabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MINFER_IQ4_GEMV_STAGE");
+        return !e || std::string_view(e) != "0";
+    }();
+    return enabled;
+}
+
 template <Type T>
 hipError_t launch(Matrix w, Activations x, float *output, unsigned tokens, hipStream_t stream,
                   unsigned columns, float *peer) {
@@ -152,19 +160,30 @@ hipError_t launch(Matrix w, Activations x, float *output, unsigned tokens, hipSt
                     x, target, {}, {}, {});
                 return hipGetLastError();
             }
-            if (w.rows >= 4096 && w.rows <= 8192 && iq4_pairs_enabled() &&
-                (w.blocks == 64 || w.blocks == 128 || w.blocks == 192)) {
+            if (w.rows >= 4096 && w.rows <= 16384 && iq4_pairs_enabled() &&
+                (w.blocks == 64 || w.blocks == 96 || w.blocks == 128 || w.blocks == 160 ||
+                 w.blocks == 192 || w.blocks == 272)) {
                 const SharedMatmulTarget target{w.payload, w.scales, w.stride, output, w.rows};
                 const unsigned grid = (w.rows + 7) / 8;
+                const bool stage = iq4_pairs_stage_enabled();
                 auto run = [&]<unsigned Blocks>() {
+                    if constexpr (Blocks == 96 || Blocks == 160 || Blocks == 272) {
+                        if (stage) {
+                            gemv_iq4_pairs<Blocks, false, true>
+                                <<<(w.rows + 15) / 16, 256, 0, stream>>>(x, target, {}, {}, {});
+                            return;
+                        }
+                    }
                     gemv_iq4_pairs<Blocks><<<grid, threads, 0, stream>>>(x, target, {}, {}, {});
                 };
-                if (w.blocks == 64)
-                    run.template operator()<64>();
-                else if (w.blocks == 128)
-                    run.template operator()<128>();
-                else
-                    run.template operator()<192>();
+                switch (w.blocks) {
+                case 64: run.template operator()<64>(); break;
+                case 96: run.template operator()<96>(); break;
+                case 128: run.template operator()<128>(); break;
+                case 160: run.template operator()<160>(); break;
+                case 192: run.template operator()<192>(); break;
+                default: run.template operator()<272>(); break;
+                }
                 return hipGetLastError();
             }
         }

@@ -5,19 +5,23 @@
 namespace minfer::gdn {
 namespace {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
-// Full Qwen4 TP2 chunks only: 8 key heads, 16 value heads, 16 columns
-// per block. Input and output bases stay in SGPRs. The largest byte
-// offset is in conv (4096 floats/token), bounded by the host dispatch.
+// Full chunks only: 8 key heads, 16 columns per block, and compile-time
+// Values (16 for Qwen4 TP2, 24 for Qwen3.8-27B TP2). Input and output bases
+// stay in SGPRs. The largest byte offset is bounded by the host dispatch.
 // v32:39 hold K, v40:47 Q, v48:50 beta/decay/V, v51:54 prediction,
 // v55:58 the previous output, and v60:70 the next chunk's global loads.
 // Match HIP: round state * decay, then fuse k * delta with that product.
 // The two decay multiplies between DPPs also satisfy the DPP RAW delay.
 // SerialFma changes only the two lane-local dot products. Select the
 // instruction sequence at assembly time, outside runtime control flow.
-template <bool SerialFma>
+template <bool SerialFma, unsigned Values>
 __device__ __forceinline__ void scan_chunks_gfx906(
     float (&state)[8], unsigned base, const float *qk, const float *conv,
     const float *gates, float *core, unsigned tokens, float scale) {
+    constexpr unsigned channels = (16 + Values) * 128;
+    constexpr unsigned gate_step = 8 * 2 * Values * 4;
+    constexpr unsigned value_step = 8 * channels * 4;
+    constexpr unsigned output_step = 8 * Values * 128 * 4;
     const unsigned tid = threadIdx.x, lane = tid % 16, col = tid / 16;
     const unsigned block_col = blockIdx.x * 16, h = block_col / 128;
     const unsigned key = (h % 8) * 128;
@@ -25,8 +29,8 @@ __device__ __forceinline__ void scan_chunks_gfx906(
     unsigned kr = base + lane * 16, vr = base + 8192 + col * 4, gr = base + 8704;
     unsigned kw = base + tid * 16, vw = base + tid * 4;
     unsigned qi = (tid / 32 * 2048 + tid % 32 * 4) * 4;
-    unsigned vi = (col * 4096 + lane) * 4;
-    unsigned gi = tid * 128, oi = (lane * 2048 + col) * 4;
+    unsigned vi = (col * channels + lane) * 4;
+    unsigned gi = tid * (2 * Values * 4), oi = (lane * (Values * 128) + col) * 4;
     unsigned reps = tokens / 8, step = 8768;
     const uint64_t vm = __ballot(tid < 128), gm = __ballot(tid < 8);
     // Store output 0 in every lane, then replace just lane i of each
@@ -42,7 +46,7 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         global_load_dword v68, %[vi], %[V]
         s_mov_b64 exec, %[gm]
         global_load_dword v69, %[gi], %[G]
-        global_load_dword v70, %[gi], %[G] offset:64
+        global_load_dword v70, %[gi], %[Gd]
         s_mov_b64 exec, %[ex]
 1:
         // Publish the prefetched tile. The barrier also retires earlier LDS reads.
@@ -61,15 +65,15 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         s_cmp_eq_u32 %[reps], 0
         s_cbranch_scc1 2f
         v_add_u32 %[qi], 0x10000, %[qi]
-        v_add_u32 %[vi], 0x20000, %[vi]
-        v_add_u32 %[gi], 0x400, %[gi]
+        v_add_u32 %[vi], %[value_step], %[vi]
+        v_add_u32 %[gi], %[gate_step], %[gi]
         global_load_dwordx4 v[60:63], %[qi], %[Q]
         global_load_dwordx4 v[64:67], %[qi], %[K]
         s_mov_b64 exec, %[vm]
         global_load_dword v68, %[vi], %[V]
         s_mov_b64 exec, %[gm]
         global_load_dword v69, %[gi], %[G]
-        global_load_dword v70, %[gi], %[G] offset:64
+        global_load_dword v70, %[gi], %[Gd]
         s_mov_b64 exec, %[ex]
 2:
         // Consume the current tile while the next global reads are in flight.
@@ -198,7 +202,7 @@ __device__ __forceinline__ void scan_chunks_gfx906(
         s_and_b64 exec, %[ex], %[lanes]
         global_store_dword %[oi], %[out], %[O]
         s_mov_b64 exec, %[ex]
-        v_add_u32 %[oi], 0x10000, %[oi]
+        v_add_u32 %[oi], %[output_step], %[oi]
         v_add_u32 %[kw], %[step], %[kw]
         v_add_u32 %[vw], %[step], %[vw]
         v_add_u32 %[k], %[step], %[k]
@@ -216,8 +220,11 @@ __device__ __forceinline__ void scan_chunks_gfx906(
           [s0] "+&v"(state[0]), [s1] "+&v"(state[1]), [s2] "+&v"(state[2]), [s3] "+&v"(state[3]),
           [s4] "+&v"(state[4]), [s5] "+&v"(state[5]), [s6] "+&v"(state[6]), [s7] "+&v"(state[7])
         : [serial] "i"(int(SerialFma)),
+          [gate_step] "i"(int(gate_step)), [value_step] "i"(int(value_step)),
+          [output_step] "i"(int(output_step)),
           [Q] "s"(qk + key), [K] "s"(qk + key + 1024), [V] "s"(conv + 2048 + block_col),
-          [G] "s"(gates + h), [O] "s"(core + block_col), [vm] "s"(vm), [gm] "s"(gm), [scale] "s"(scale),
+          [G] "s"(gates + h), [Gd] "s"(gates + h + Values), [O] "s"(core + block_col),
+          [vm] "s"(vm), [gm] "s"(gm), [scale] "s"(scale),
           [lanes] "s"(0x00ff00ff00ff00ffull),
           [m1] "s"(first << 1),
           [m2] "s"(first << 2),

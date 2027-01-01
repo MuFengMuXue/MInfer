@@ -31,19 +31,30 @@ __global__ void normalize(Groups s, const float *input, const float *weight, flo
     }
 }
 
-// One float4 per thread. The first wave replays normalize's strided
-// chain and wave reduction in the original order.
-template <unsigned width, bool Scaled = false>
-__global__ __launch_bounds__(width / 4)
+// Vectorized decode norm. The first wave replays normalize's strided
+// chain and wave reduction in the original order. Widths above 4096 use
+// fewer than width / 4 threads and loop over float4 vectors.
+template <unsigned width, bool Scaled = false, unsigned threads = width / 4>
+__global__ __launch_bounds__(threads)
 void normalize_decode(const float *input, const float *weight, float *output, float epsilon,
                       float scale = 1.f) {
-    static_assert(width % 256 == 0 && width <= 4096);
+    static_assert(width % 256 == 0 && width <= 8192);
+    static_assert(threads >= 64 && threads <= 1024 && threads % 64 == 0);
+    constexpr unsigned vectors = width / 4;
+    constexpr unsigned per_thread = (vectors + threads - 1) / threads;
     __shared__ float values[width];
     __shared__ float inverse;
     const unsigned tid = threadIdx.x;
     const unsigned base = blockIdx.x * width;
-    const float4 v = reinterpret_cast<const float4 *>(input + base)[tid];
-    reinterpret_cast<float4 *>(values)[tid] = v;
+    float4 v[per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < per_thread; ++j) {
+        const unsigned i = tid + j * threads;
+        if (i < vectors) {
+            v[j] = reinterpret_cast<const float4 *>(input + base)[i];
+            reinterpret_cast<float4 *>(values)[i] = v[j];
+        }
+    }
     __syncthreads();
     if (tid < 64) {
         float squares = 0;
@@ -57,15 +68,22 @@ void normalize_decode(const float *input, const float *weight, float *output, fl
             inverse = inv;
     }
     __syncthreads();
-    const float4 w = reinterpret_cast<const float4 *>(weight + base)[tid];
     auto apply = [&](float value, float weight) {
         value *= inverse;
         if constexpr (Scaled)
             value *= scale;
         return value * weight;
     };
-    const float4 y{apply(v.x, w.x), apply(v.y, w.y), apply(v.z, w.z), apply(v.w, w.w)};
-    reinterpret_cast<float4 *>(output + base)[tid] = y;
+#pragma unroll
+    for (unsigned j = 0; j < per_thread; ++j) {
+        const unsigned i = tid + j * threads;
+        if (i < vectors) {
+            const float4 w = reinterpret_cast<const float4 *>(weight + base)[i];
+            const float4 y{apply(v[j].x, w.x), apply(v[j].y, w.y),
+                           apply(v[j].z, w.z), apply(v[j].w, w.w)};
+            reinterpret_cast<float4 *>(output + base)[i] = y;
+        }
+    }
 }
 
 // Preserve normalize's lane order. Each lane retains its strided input
@@ -178,6 +196,9 @@ hipError_t rms_norm(Groups s, unsigned tokens, const float *input, const float *
         normalize_decode<2816><<<s.count, 704, 0, stream>>>(input, weight, output, s.epsilon);
     else if (multiwave && s.width == 4096)
         normalize_decode<4096><<<s.count, 1024, 0, stream>>>(input, weight, output, s.epsilon);
+    else if (multiwave && s.width == 5120)
+        normalize_decode<5120, false, 1024><<<s.count, 1024, 0, stream>>>(
+            input, weight, output, s.epsilon);
     else
         normalize<false><<<tokens * s.count, 64, 0, stream>>>(s, input, weight, output, 1.f);
     return hipGetLastError();

@@ -114,12 +114,12 @@ __global__ void gemv_iq4_pairs(Activations x, SharedMatmulTarget t0, SharedMatmu
     // Large projections amortize one cooperative input load over 16 rows.
     // All lanes participate before any incomplete output row can return.
     if constexpr (StageInput) {
-        static_assert(Blocks == 128 && !Shared);
+        static_assert(!Shared && Blocks % 16 == 0);
         __shared__ Int8Block values[Blocks];
         __shared__ float scales[Blocks];
-        if (threadIdx.x < Blocks) {
-            values[threadIdx.x] = reinterpret_cast<const Int8Block *>(x.values)[threadIdx.x];
-            scales[threadIdx.x] = x.scales[threadIdx.x];
+        for (unsigned i = threadIdx.x; i < Blocks; i += blockDim.x) {
+            values[i] = reinterpret_cast<const Int8Block *>(x.values)[i];
+            scales[i] = x.scales[i];
         }
         __syncthreads();
         x = {reinterpret_cast<int8_t *>(values), scales};

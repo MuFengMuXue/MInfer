@@ -33,6 +33,10 @@ cmake --build build
 
 ![Qwen4-35B-A3B 上下文扩展实测](assets/bench-release-qwen4.svg)
 
+### Qwen3.8-27B · IQ4_NL
+
+![Qwen3.8-27B IQ4_NL 上下文扩展实测](assets/bench-release-qwen38.svg)
+
 ### Qwen3.5-9B · Q8_0
 
 ![Qwen3.5-9B Q8_0 上下文扩展实测](assets/bench-release-qwen35-q8.svg)

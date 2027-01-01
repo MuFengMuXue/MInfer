@@ -353,6 +353,11 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
                     <<<dim3(s.queries / 4, tokens), 512, 0, stream>>>(
                         cache, mask, query, in.query, position, position_device, output, {}, 0);
         } else if (!Window && !options.unit_score && options.pair_prefill && tokens > 1 && cache.capacity >= 512 && s.width == 256 &&
+            (s.queries / s.kv_heads) % 6 == 0)
+            // Group all six local query heads sharing one KV head on 27B GQA.
+            flash_grouped<6, Gated><<<dim3(s.queries / 6, tokens), 512, 0, stream>>>(
+                cache, mask, query, in.query, position, position_device, output, {}, 0);
+        else if (!Window && !options.unit_score && options.pair_prefill && tokens > 1 && cache.capacity >= 512 && s.width == 256 &&
             (s.queries / s.kv_heads) % 2 == 0)
             flash_grouped<2, Gated><<<dim3(s.queries / 2, tokens), 512, 0, stream>>>(
                 cache, mask, query, in.query, position, position_device, output, {}, 0);

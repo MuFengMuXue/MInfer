@@ -27,6 +27,13 @@ bool unit_prefill_grouped_enabled() {
     }();
     return enabled;
 }
+bool gqa128_prefill_enabled() {
+    static const bool enabled = [] {
+        const char *e = std::getenv("MINFER_GQA128_PREFILL");
+        return !e || std::string_view(e) != "0";
+    }();
+    return enabled;
+}
 enum class PairAccess { off, indexed, dense };
 constexpr unsigned indexed_parts = 32;
 constexpr unsigned dense_parts = 64;
@@ -163,6 +170,11 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
                               unit_prefill_grouped_enabled() &&
                               ((s.width == 256 && window && (s.queries / s.kv_heads) % 2 == 0) ||
                                (s.width == 512 && !window && (s.queries / s.kv_heads) % 4 == 0));
+    const bool gqa128_prefill = tokens > 1 && !options.unit_score && s.width == 128 &&
+                                !s.block_key && !s.block_value && !mask.flags &&
+                                cache.capacity >= 512 && s.queries > s.kv_heads &&
+                                (s.queries / s.kv_heads) % 4 == 0 &&
+                                gqa128_prefill_enabled();
     const bool four_heads = tiled && (s.queries / s.kv_heads) % 4 == 0;
     const bool quant = output_quant.values || output_quant.scales;
     if (quant && (!output_quant.values || !output_quant.scales))
@@ -234,6 +246,19 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
             if (s.width == 256)
                 return run.template operator()<2, 256, true>();
             return run.template operator()<4, 512, false>();
+        }
+        if (gqa128_prefill) {
+            const unsigned ratio = s.queries / s.kv_heads;
+            auto run = [&]<unsigned Heads>() -> hipError_t {
+                flash_grouped<Heads, Gated, false, false, false, false, 0, false, false, false,
+                              false, 128, Window, false>
+                    <<<dim3(s.queries / Heads, tokens), 512, 0, stream>>>(
+                        cache, mask, query, in.query, position, position_device, output, {}, tokens);
+                return hipGetLastError();
+            };
+            if (ratio % 8 == 0)
+                return run.template operator()<8>();
+            return run.template operator()<4>();
         }
         if (tiled && tokens == 1) {
             const unsigned parts = options.split_parts;

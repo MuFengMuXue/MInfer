@@ -22,14 +22,14 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
     const auto &s = cache.heads;
     constexpr unsigned width = MaxWidth, waves = Parts ? Parts : 8;
     constexpr unsigned blocks_per_head = width / 32;
-    constexpr unsigned chunks = width / 256;
+    constexpr unsigned chunks = (width + 255) / 256;
     static_assert(!Compact || (Sparse && !Parts && Heads == 4));
     static_assert(!Indexed || (Parts && BlockValue && !Sparse));
     static_assert(!Parts || (!QuantOut && !Sparse));
-    static_assert(Heads == 1 || Heads == 2 || Heads == 4 || Heads == 6);
+    static_assert(Heads == 1 || Heads == 2 || Heads == 4 || Heads == 6 || Heads == 8 || Heads == 16);
     static_assert(!Dense || (!Sparse && !Parts && (Heads == 4 || Heads == 6) && BlockKey && BlockValue));
     static_assert(!PairRows || (Dense && QuantOut));
-    static_assert(width == 256 || width == 512);
+    static_assert(width == 128 || width == 256 || width == 512);
     static_assert(!QuantOut || width == 256);
     static_assert(!Parts || width == 256);
     static_assert(!Window || (!BlockKey && !BlockValue && !Indexed && !PairRows));
@@ -183,6 +183,37 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
                                 for (unsigned i = 0; i < 4; ++i)
                                     accum[h][c * 4 + i] += w * v[i];
                             }
+                        }
+                    }
+                }
+                return;
+            }
+            if constexpr (!BlockValue && width == 128) {
+                // Two adjacent channels per lane cover the 128-wide head with
+                // aligned 16-bit value loads.
+                uint16_t values[N];
+                float scales[N];
+#pragma unroll
+                for (unsigned u = 0; u < N; ++u) {
+                    const unsigned pos = Window ? (start + j + u) % cache.rows : start + j + u;
+                    const size_t base = (size_t(pos) * s.kv_heads + kv) * width + lane * 2;
+                    values[u] = *reinterpret_cast<const uint16_t *>(cache.value.data + base);
+                    scales[u] = quant::fp16(cache.value.scales[base / 32]);
+                }
+#pragma unroll
+                for (unsigned u = 0; u < N; ++u) {
+                    const float scale = scales[u];
+                    const float v0 = scale * float(int8_t(uint8_t(values[u])));
+                    const float v1 = scale * float(int8_t(uint8_t(values[u] >> 8)));
+#pragma unroll
+                    for (unsigned h = 0; h < queries; ++h) {
+                        const float w = tiled
+                            ? __int_as_float(__builtin_amdgcn_readlane(
+                                  __float_as_int(weights[h]), j + u))
+                            : __shfl(weights[h], j + u, 64);
+                        if (Dense || Compact || w != 0) {
+                            accum[h][0] += w * v0;
+                            accum[h][1] += w * v1;
                         }
                     }
                 }
@@ -386,7 +417,11 @@ void flash_grouped(Cache cache, Mask mask, Q8 query, const float *qg, unsigned p
                 maxima[h][wave] = peak[h];
                 sums[h][wave] = denom[h];
             }
-            if constexpr (width == 256) {
+            if constexpr (width == 128) {
+#pragma unroll
+                for (unsigned i = 0; i < 2; ++i)
+                    partial[h % 2][wave][lane * 2 + i] = accum[h][i];
+            } else if constexpr (width == 256) {
 #pragma unroll
                 for (unsigned i = 0; i < 4; ++i)
                     partial[h % 2][wave][lane * 4 + i] = accum[h][i];

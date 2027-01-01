@@ -86,6 +86,54 @@ void normalize_decode(const float *input, const float *weight, float *output, fl
     }
 }
 
+// Prefill path for a single 5120-wide group. Load the row once through
+// shared memory, preserve normalize's lane reduction order, then write the
+// scaled weight product with coalesced float4 stores.
+template <unsigned width, unsigned threads>
+__global__ __launch_bounds__(threads)
+void normalize_prefill(const float *input, const float *weight, float *output, float epsilon) {
+    static_assert(width % 256 == 0 && threads >= 64 && threads <= 1024 && threads % 64 == 0);
+    constexpr unsigned vectors = width / 4;
+    constexpr unsigned per_thread = (vectors + threads - 1) / threads;
+    __shared__ float values[width];
+    __shared__ float inverse;
+    const unsigned tid = threadIdx.x;
+    const unsigned base = blockIdx.x * width;
+    float4 v[per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < per_thread; ++j) {
+        const unsigned i = tid + j * threads;
+        if (i < vectors) {
+            v[j] = reinterpret_cast<const float4 *>(input + base)[i];
+            reinterpret_cast<float4 *>(values)[i] = v[j];
+        }
+    }
+    __syncthreads();
+    if (tid < 64) {
+        float squares = 0;
+#pragma unroll
+        for (unsigned j = 0; j < width / 64; ++j) {
+            const float value = values[tid + j * 64];
+            squares = fmaf(value, value, squares);
+        }
+        const float inv = rsqrtf(wave_sum(squares) / width + epsilon);
+        if (!tid)
+            inverse = inv;
+    }
+    __syncthreads();
+    const float inv = inverse;
+#pragma unroll
+    for (unsigned j = 0; j < per_thread; ++j) {
+        const unsigned i = tid + j * threads;
+        if (i < vectors) {
+            const float4 w = reinterpret_cast<const float4 *>(weight)[i];
+            const float4 y{v[j].x * inv * w.x, v[j].y * inv * w.y,
+                           v[j].z * inv * w.z, v[j].w * inv * w.w};
+            reinterpret_cast<float4 *>(output + base)[i] = y;
+        }
+    }
+}
+
 // Preserve normalize's lane order. Each lane retains its strided input
 // until the wave has the inverse RMS, then emits both output formats.
 template <unsigned Width>
@@ -189,6 +237,20 @@ hipError_t rms_norm(Groups s, unsigned tokens, const float *input, const float *
                     hipStream_t stream) {
     if (!s.valid(tokens) || !input || !weight || !output)
         return hipErrorInvalidValue;
+    const bool aligned = (reinterpret_cast<uintptr_t>(input) |
+                          reinterpret_cast<uintptr_t>(weight) |
+                          reinterpret_cast<uintptr_t>(output)) % alignof(float4) == 0;
+    if (aligned && tokens > 1 && s.count == 1 && s.width == 5120) {
+        static const bool enabled = [] {
+            const char *e = std::getenv("MINFER_NORM_PREFILL");
+            return !e || std::string_view(e) != "0";
+        }();
+        if (enabled) {
+            normalize_prefill<5120, 1024><<<tokens, 1024, 0, stream>>>(
+                input, weight, output, s.epsilon);
+            return hipGetLastError();
+        }
+    }
     const bool multiwave = use_multiwave(tokens, input, weight, output);
     if (multiwave && s.width == 2048)
         normalize_decode<2048><<<s.count, 512, 0, stream>>>(input, weight, output, s.epsilon);

@@ -994,8 +994,9 @@ void HybridRunner::evaluate(std::span<const uint32_t> tokens, Perplexity *result
                         break;
                     static const bool defer_enabled = enabled("MINFER_DEFER_MERGE", true);
                     const bool defer_merge = defer_enabled && n > 1 &&
-                        spec.residual == model::Residual::gated && bf16 && published[0] &&
-                        published[1];
+                        (spec.residual == model::Residual::gated ||
+                         spec.residual == model::Residual::add) &&
+                        bf16 && published[0] && published[1];
                     std::array<const uint16_t *, 2> branch_peer{};
                     if (defer_merge) {
                         for (int r : {0, 1})

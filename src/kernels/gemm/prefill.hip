@@ -10,12 +10,28 @@ namespace minfer::quant {
 namespace {
 constexpr unsigned rows = 64, columns = 64, workers = 256;
 
-// One workgroup quantizes one 128-value stripe of a token. Store four
-// consecutive 32-value blocks in [stripe][token] order without a transpose.
-__global__ void quantize_stripes(const float *input, Activations x) {
-    const size_t src = size_t(blockIdx.y) * gridDim.x + blockIdx.x;
-    const size_t dst = size_t(blockIdx.x) * gridDim.y + blockIdx.y;
-    quantize_value(input[src * 128 + threadIdx.x], x, dst * 128 + threadIdx.x);
+// One workgroup quantizes one 128-value stripe for several adjacent tokens.
+// Store four consecutive 32-value blocks in [stripe][token] order without a
+// transpose. Consecutive 128-thread groups keep each half-wave aligned to one
+// 32-value quantization block while making the grouped stores contiguous.
+template <unsigned TokensPerBlock>
+__global__ __launch_bounds__(128 * TokensPerBlock)
+void quantize_stripes(const float *input, Activations x, unsigned tokens, unsigned k) {
+    const unsigned local = threadIdx.x & 127;
+    const unsigned token = blockIdx.y * TokensPerBlock + threadIdx.x / 128;
+    if (token >= tokens)
+        return;
+    const size_t src = size_t(token) * k + blockIdx.x * 128 + local;
+    const size_t dst = (size_t(blockIdx.x) * tokens + token) * 128 + local;
+    quantize_value(input[src], x, dst);
+}
+
+void launch_quantize_stripes(const float *input, Activations x, unsigned tokens, unsigned k,
+                             hipStream_t stream) {
+    constexpr unsigned tokens_per_block = 4;
+    quantize_stripes<tokens_per_block>
+        <<<dim3(k / 128, (tokens + tokens_per_block - 1) / tokens_per_block),
+           128 * tokens_per_block, 0, stream>>>(input, x, tokens, k);
 }
 
 struct Stripe {
@@ -336,9 +352,14 @@ hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsign
     return hipGetLastError();
 }
 
-__global__ void swiglu_quantize_repacked(const float *gate, const float *up, Activations hidden,
-                                         unsigned tokens, unsigned rows) {
-    const unsigned group = blockIdx.x, token = blockIdx.y, lane = threadIdx.x;
+template <unsigned TokensPerBlock>
+__global__ __launch_bounds__(128 * TokensPerBlock)
+void swiglu_quantize_repacked(const float *gate, const float *up, Activations hidden,
+                              unsigned tokens, unsigned rows) {
+    const unsigned group = blockIdx.x, lane = threadIdx.x & 127;
+    const unsigned token = blockIdx.y * TokensPerBlock + threadIdx.x / 128;
+    if (token >= tokens)
+        return;
     const unsigned row = group * 128 + lane;
     const float value = swiglu_value(gate[size_t(token) * rows + row],
                                      up[size_t(token) * rows + row]);
@@ -638,7 +659,7 @@ hipError_t project_quantized(const Binding &w, const float *input, Activations t
     const dim3 grid(l.rows / rows, tokens / columns);
     const auto *scales = reinterpret_cast<const uint16_t *>(w.scales);
     if (mode == Schedule::stripe || mode == Schedule::paired) {
-        quantize_stripes<<<dim3(l.k / 128, tokens), 128, 0, stream>>>(input, tmp);
+        launch_quantize_stripes(input, tmp, tokens, l.k, stream);
         if (auto status = hipGetLastError(); status != hipSuccess)
             return status;
         if (mode == Schedule::paired) {
@@ -662,7 +683,7 @@ hipError_t quantize_repacked(const float *input, Activations x, unsigned tokens,
     if (!input || !x.values || !x.scales || !tokens || tokens > 4096 || !k || k % 128 ||
         k > UINT32_MAX)
         return hipErrorInvalidValue;
-    quantize_stripes<<<dim3(k / 128, tokens), 128, 0, stream>>>(input, x);
+    launch_quantize_stripes(input, x, tokens, k, stream);
     return hipGetLastError();
 }
 
@@ -700,8 +721,11 @@ hipError_t dense_swiglu_repacked(const Binding &gate, const Binding &up, Activat
         status = launch_scalar_ffn(up, input, up_out, tokens, stream, workspace);
         if (status != hipSuccess)
             return status;
-        swiglu_quantize_repacked<<<dim3(unsigned(a.rows) / 128, tokens), 128, 0, stream>>>(
-            gate_out, up_out, hidden, tokens, unsigned(a.rows));
+        constexpr unsigned tokens_per_block = 4;
+        swiglu_quantize_repacked<tokens_per_block>
+            <<<dim3(unsigned(a.rows) / 128, (tokens + tokens_per_block - 1) / tokens_per_block),
+               128 * tokens_per_block, 0, stream>>>(
+                gate_out, up_out, hidden, tokens, unsigned(a.rows));
         return hipGetLastError();
     }
     const repacked::WRow gw{gate.payload, reinterpret_cast<const uint16_t *>(gate.scales),

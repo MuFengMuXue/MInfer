@@ -203,7 +203,8 @@ void ResidualPath::update(const float *block, unsigned n, const uint16_t *peer) 
     if (!n || n > capacity)
         throw std::invalid_argument("invalid residual update size");
     const auto status = kind_ == Residual::add
-        ? add_f32(state, block, state, n * groups.width, stream)
+        ? (peer ? add_tp2_bf16_f32(state, block, peer, n * groups.width, stream)
+                : add_f32(state, block, state, n * groups.width, stream))
         : residual::combine(groups, n, injection, block, state, stream, peer);
     check(status, rank, "residual update");
 }

@@ -45,4 +45,6 @@ inline hipError_t sum_tp2(const float *rank0, const float *rank1, float *out, un
 }
 // Direct P2P only. Round the local partial to the same precision as its mirror.
 hipError_t sum_tp2_bf16(float *local, const uint16_t *peer, unsigned count, hipStream_t stream);
+hipError_t add_tp2_bf16_f32(float *state, const float *local, const uint16_t *peer,
+                            unsigned count, hipStream_t stream);
 } // namespace minfer

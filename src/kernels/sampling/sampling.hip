@@ -139,12 +139,28 @@ __global__ void add_bf16(float *local, const uint16_t *peer, unsigned count) {
     if (i < count)
         local[i] = unpack_bf16(pack_bf16(local[i])) + unpack_bf16(peer[i]);
 }
+__global__ void add_bf16_f32(float *state, const float *local, const uint16_t *peer,
+                             unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const float partial = unpack_bf16(pack_bf16(local[i])) + unpack_bf16(peer[i]);
+        state[i] = state[i] + partial;
+    }
+}
 } // namespace
 
 hipError_t sum_tp2_bf16(float *local, const uint16_t *peer, unsigned count, hipStream_t stream) {
     if (!local || !peer || !count)
         return hipErrorInvalidValue;
     add_bf16<<<1 + (count - 1) / 256, 256, 0, stream>>>(local, peer, count);
+    return hipGetLastError();
+}
+
+hipError_t add_tp2_bf16_f32(float *state, const float *local, const uint16_t *peer,
+                            unsigned count, hipStream_t stream) {
+    if (!state || !local || !peer || !count)
+        return hipErrorInvalidValue;
+    add_bf16_f32<<<1 + (count - 1) / 256, 256, 0, stream>>>(state, local, peer, count);
     return hipGetLastError();
 }
 

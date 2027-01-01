@@ -8,6 +8,11 @@ namespace minfer::quant {
 hipError_t draft_eh(const Binding &w, const float *input, Activations x, unsigned tokens,
                     float *out, hipStream_t stream);
 
+// Normalize embedding and full HC residual directly into the projection input.
+hipError_t draft_eh_norm(const Binding &w, const float *embedding, const float *residual,
+                         const float *enorm, const float *hnorm, float epsilon, Activations x,
+                         unsigned tokens, float *out, hipStream_t stream);
+
 // Draft-only Q8 screening. Caller owns the device table and provides
 // 256 + rows / 32 aligned unsigned words of temporary storage.
 size_t draft_table_words(const Binding &w);

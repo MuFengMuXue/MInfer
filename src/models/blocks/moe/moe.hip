@@ -120,6 +120,12 @@ hipError_t verify(const Weights &w, VerifyWorkspace tmp, const float *input,
     };
     if (tokens == 2)
         launch.template operator()<2>();
+    // Five and six tokens fit in one wave per row without the register
+    // pressure of a full eight-token tile. Avoid rereading the router.
+    else if (tokens == 5)
+        launch.template operator()<5>();
+    else if (tokens == 6)
+        launch.template operator()<6>();
     else
         launch.template operator()<4>();
     auto status = hipGetLastError();
@@ -128,7 +134,7 @@ hipError_t verify(const Weights &w, VerifyWorkspace tmp, const float *input,
     verify_routes<<<1, tokens * 64, 0, stream>>>(tmp.logits, tmp.ids, tmp.probability, tmp.masks);
     if ((status = hipGetLastError()) != hipSuccess)
         return status;
-    verify_gate_up<<<dim3(32, tokens * 8), 512, 0, stream>>>(
+    verify_gate_up<<<dim3(64, tokens * 8), 256, 0, stream>>>(
         r.gate, r.up, ready, tmp.ids, tmp.masks, tmp.routed);
     if ((status = hipGetLastError()) != hipSuccess)
         return status;

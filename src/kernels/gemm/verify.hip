@@ -1,6 +1,7 @@
 #include "kernels/common/reduction.hip.hpp"
 #include "kernels/gemm/verify.hpp"
 #include "kernels/gemm/matrix.hip.hpp"
+#include "kernels/quant/activation.hip.hpp"
 #include <cfloat>
 
 namespace minfer::quant {
@@ -188,18 +189,52 @@ template <Type T> __global__ void project_draft(Matrix w, Activations x, float *
             out[(4 * t + stream) * w.rows + row] = sum;
     }
 }
-} // namespace
+// Each token has two independent RMS reductions. Preserve the original
+// 64-lane FMA chains, including the single reduction over all four HC streams.
+template<unsigned Width>
+__device__ __forceinline__ void norm_input(const float *input, const float *weight,
+                                           float epsilon, Activations x, unsigned offset,
+                                           float *values) {
+    const unsigned tid = threadIdx.x;
+#pragma unroll
+    for (unsigned i = tid; i < Width; i += 1024)
+        values[i] = input[i];
+    __syncthreads();
+    __shared__ float inverse;
+    if (tid < 64) {
+        float squares = 0;
+#pragma unroll
+        for (unsigned i = tid; i < Width; i += 64)
+            squares = fmaf(values[i], values[i], squares);
+        const float inv = rsqrtf(wave_sum(squares) / Width + epsilon);
+        if (!tid)
+            inverse = inv;
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned i = tid; i < Width; i += 1024)
+        quantize_value(values[i] * inverse * weight[i], x, offset + i);
+}
 
-hipError_t draft_eh(const Binding &w, const float *input, Activations x, unsigned tokens,
-                    float *out, hipStream_t stream) {
-    if (!tokens || tokens > 7 || w.layout.k != 4096 ||
-        w.layout.rows != 2048 || !token_major_projection_supported(w, tokens * 4))
-        return hipErrorNotSupported;
-    if (!out || reinterpret_cast<uintptr_t>(x.values) % alignof(Int8Block))
-        return hipErrorInvalidValue;
-    const auto status = quantize(input, x, tokens * 5, 2048, stream);
-    if (status != hipSuccess)
-        return status;
+__global__ __launch_bounds__(1024) void draft_norm(const float *embedding, const float *residual,
+                                                   const float *enorm, const float *hnorm,
+                                                   float epsilon, Activations x) {
+    __shared__ float values[8192];
+    const unsigned t = blockIdx.x;
+    if (!blockIdx.y)
+        norm_input<2048>(embedding + t * 2048, enorm, epsilon, x, t * 2048, values);
+    else
+        norm_input<8192>(residual + t * 8192, hnorm, epsilon, x,
+                         gridDim.x * 2048 + t * 8192, values);
+}
+
+bool draft_supported(const Binding &w, unsigned tokens) {
+    return tokens && tokens <= 7 && w.layout.k == 4096 && w.layout.rows == 2048 &&
+           token_major_projection_supported(w, tokens * 4);
+}
+
+hipError_t launch_draft(const Binding &w, Activations x, unsigned tokens,
+                        float *out, hipStream_t stream) {
     Matrix m{w.payload, reinterpret_cast<const uint16_t *>(w.scales), 2048, 128,
              w.layout.payload_stride};
     if (w.layout.type == Type::q8)
@@ -207,6 +242,34 @@ hipError_t draft_eh(const Binding &w, const float *input, Activations x, unsigne
     else
         project_draft<Type::iq4><<<dim3(m.rows, tokens), 64, 0, stream>>>(m, x, out);
     return hipGetLastError();
+}
+
+} // namespace
+
+hipError_t draft_eh(const Binding &w, const float *input, Activations x, unsigned tokens,
+                    float *out, hipStream_t stream) {
+    if (!draft_supported(w, tokens))
+        return hipErrorNotSupported;
+    if (!out || reinterpret_cast<uintptr_t>(x.values) % alignof(Int8Block))
+        return hipErrorInvalidValue;
+    const auto status = quantize(input, x, tokens * 5, 2048, stream);
+    if (status != hipSuccess)
+        return status;
+    return launch_draft(w, x, tokens, out, stream);
+}
+
+hipError_t draft_eh_norm(const Binding &w, const float *embedding, const float *residual,
+                         const float *enorm, const float *hnorm, float epsilon, Activations x,
+                         unsigned tokens, float *out, hipStream_t stream) {
+    if (!draft_supported(w, tokens))
+        return hipErrorNotSupported;
+    if (!embedding || !residual || !enorm || !hnorm || !(epsilon > 0) || !x.values ||
+        !x.scales || !out || reinterpret_cast<uintptr_t>(x.values) % alignof(Int8Block))
+        return hipErrorInvalidValue;
+    draft_norm<<<dim3(tokens, 2), 1024, 0, stream>>>(embedding, residual, enorm, hnorm, epsilon, x);
+    if (auto status = hipGetLastError(); status != hipSuccess)
+        return status;
+    return launch_draft(w, x, tokens, out, stream);
 }
 
 size_t draft_table_words(const Binding &w) {

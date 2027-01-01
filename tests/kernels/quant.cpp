@@ -542,6 +542,11 @@ void check_draft_eh(Type type) {
     Buffer<float> scales(28 * 2 * width / 32);
     const Activations x{values.ptr, scales.ptr};
     input.upload(s.x);
+    Buffer<float> affine(5 * width);
+    std::vector<float> gamma(5 * width);
+    for (unsigned i = 0; i < gamma.size(); ++i)
+        gamma[i] = 0.5f + (i % 103) * 0.01f;
+    affine.upload(gamma);
     for (unsigned n = 1; n <= 7; ++n) {
         std::vector<float> pairs(n * 8 * width);
         for (unsigned r = 0; r < 4 * n; ++r) {
@@ -557,6 +562,26 @@ void check_draft_eh(Type type) {
         const auto actual = output.read(expected.size());
         if (std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)))
             throw std::runtime_error("draft EH mismatch for tokens=" + std::to_string(n));
+
+        constexpr float eps = 1e-6f;
+        auto *residual = input.ptr + n * width;
+        check(rms_norm({width, 1, eps}, n, input.ptr, affine.ptr, joined.ptr, nullptr));
+        check(rms_norm({4 * width, 1, eps}, n, residual, affine.ptr + width,
+                       joined.ptr + n * width, nullptr));
+        check(draft_eh(w, joined.ptr, x, n, output.ptr, nullptr));
+        const auto reference = output.read(expected.size());
+        const auto q = values.read(n * 5 * width);
+        const auto d = scales.read(n * 5 * width / 32);
+        check(hipMemset(output.ptr, 0xff, expected.size() * sizeof(float)));
+        check(hipMemset(x.values, 0xff, q.size()));
+        check(hipMemset(x.scales, 0xff, d.size() * sizeof(float)));
+        check(draft_eh_norm(w, input.ptr, residual, affine.ptr, affine.ptr + width, eps,
+                            x, n, output.ptr, nullptr));
+        if (q != values.read(q.size()) ||
+            std::memcmp(d.data(), scales.read(d.size()).data(), d.size() * sizeof(float)) ||
+            std::memcmp(reference.data(), output.read(reference.size()).data(),
+                        reference.size() * sizeof(float)))
+            throw std::runtime_error("draft EH normalization mismatch for tokens=" + std::to_string(n));
     }
 }
 

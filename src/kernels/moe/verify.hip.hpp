@@ -95,7 +95,7 @@ __global__ __launch_bounds__(64) void verify_router_shared(
     }
 }
 
-__global__ __launch_bounds__(512) void verify_gate_up(
+__global__ __launch_bounds__(256) void verify_gate_up(
     quant::Binding gate, quant::Binding up, quant::Activations x, const unsigned *ids,
     const unsigned long long *masks, float *routed) {
     constexpr unsigned rows = 256, blocks = 64;
@@ -103,7 +103,7 @@ __global__ __launch_bounds__(512) void verify_gate_up(
     auto mask = masks[first];
     if (!mask)
         return;
-    const unsigned lane = threadIdx.x % 64, row = blockIdx.x * 8 + threadIdx.x / 64;
+    const unsigned lane = threadIdx.x % 64, row = blockIdx.x * 4 + threadIdx.x / 64;
     const unsigned wi = ids[first] * rows + row;
     using Traits = quant::QuantTraits<quant::Type::iq4>;
     const auto gv = Traits::unpack(reinterpret_cast<const Traits::Packed *>(

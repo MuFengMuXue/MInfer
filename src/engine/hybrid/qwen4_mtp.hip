@@ -85,12 +85,24 @@ void HybridRunner::Card::draft_input(std::span<const uint32_t> tokens, const flo
     auto tmp = scratch;
     const auto &b = blocks.at(mtp);
     const auto eps = attention.rotation.epsilon;
-    auto *e = tmp.take(n * (hidden + channels));
-    auto *h = e + n * hidden;
     const auto status = tokens.empty()
         ? quant::embedding_device(token_table, token_dev, 1, path.input_buffer(), stream)
         : quant::embedding(token_table, tokens, tmp.take<uint32_t>(n), path.input_buffer(), stream);
     check(status, rank, "draft embedding");
+    const auto &projection = b("nextn.eh_proj");
+    const bool shared_eh = n <= 7 && hybrid_detail::enabled("MINFER_MTP_SHARED_EH", true);
+    if (shared_eh && !prefill) {
+        auto work = tmp;
+        const auto result = quant::draft_eh_norm(
+            projection, path.input(), source, b.fp("nextn.enorm"), b.fp("nextn.hnorm"), eps,
+            work.activations(n * (hidden + channels)), n, path.values(), stream);
+        if (result != hipErrorNotSupported) {
+            check(result, rank, "draft normalized EH projection");
+            return;
+        }
+    }
+    auto *e = tmp.take(n * (hidden + channels));
+    auto *h = e + n * hidden;
     check(rms_norm({hidden, 1, eps}, n, path.input(), b.fp("nextn.enorm"), e, stream),
           rank, "draft embedding norm");
     // Prompt position zero has no predecessor. Subsequent pairs are (H[p-1], x[p]).
@@ -99,8 +111,7 @@ void HybridRunner::Card::draft_input(std::span<const uint32_t> tokens, const flo
     if (n > unsigned(prefill))
         check(rms_norm({channels, 1, eps}, n - unsigned(prefill), source, b.fp("nextn.hnorm"),
                        h + unsigned(prefill) * channels, stream), rank, "draft hidden norm");
-    const auto &projection = b("nextn.eh_proj");
-    if (n <= 7 && hybrid_detail::enabled("MINFER_MTP_SHARED_EH", true)) {
+    if (shared_eh && prefill) {
         auto work = tmp;
         const auto result = quant::draft_eh(projection, e, work.activations(n * (hidden + channels)),
                                             n, path.values(), stream);

@@ -15,7 +15,9 @@ struct alignas(128) DecodeHeader {
     // The error latch is shared so a timeout stops all subsequent rows.
     unsigned extra_ready[7][2];
     unsigned extra_sequence[7];
-    unsigned readers[8]; // four local HC consumers per stripe
+    // Each HC reader advances its own sequence without waiting on sibling
+    // blocks. Standalone transfers advance all four copies on their behalf.
+    unsigned reader_sequence[8][4];
 };
 static_assert(sizeof(DecodeHeader) == 256);
 

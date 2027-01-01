@@ -592,13 +592,14 @@ void check_draft_eh(Type type) {
 void check_tp_norm(unsigned tokens) {
     constexpr Groups shape{2048, 4, 1e-6f};
     const unsigned words = tokens * shape.width, full = words * 4;
+    constexpr unsigned start = UINT32_MAX - 4, rounds = 8;
     engine::Streams streams;
     core::Pair pair(Link::p2p, words, streams.array(), words);
     struct Data {
         Buffer<float> input, state, norm, weight, injection, scales;
         Buffer<int8_t> values;
         Data(unsigned n, unsigned words)
-            : input(words * 8), state(2 * n), norm(2 * n), weight(8192),
+            : input(words * rounds), state(2 * n), norm(2 * n), weight(8192),
               injection(n / 2048), scales(2 * n / 32), values(2 * n) {}
     };
     std::unique_ptr<Data> card[2];
@@ -613,34 +614,44 @@ void check_tp_norm(unsigned tokens) {
     for (unsigned r : {0u, 1u}) {
         check(hipSetDevice(r));
         auto &d = card[r] = std::make_unique<Data>(full, words);
-        d->input.upload(samples(words * 8, 17 + r));
+        d->input.upload(samples(words * rounds, 17 + r));
         d->weight.upload(samples(8192, 18));
         d->injection.upload(samples(tokens * 4, 19));
         d->state.upload(std::vector<float>(2 * full));
         core::DecodeHeader header{};
-        header.sequence = UINT32_MAX - 3;
+        header.sequence = start;
         std::fill_n(header.extra_sequence, 7, header.sequence);
-        std::fill_n(header.readers, 8, UINT32_MAX - 3);
+        for (auto &row : header.reader_sequence)
+            std::fill(std::begin(row), std::end(row), header.sequence);
         check(hipMemcpy(pair.decode_port(r).local, &header, sizeof(header), hipMemcpyHostToDevice));
     }
-    for (unsigned j = 0; j < 8; ++j) {
+    for (unsigned j = 0; j < rounds; ++j) {
         for (unsigned r : {0u, 1u}) {
             check(hipSetDevice(r));
             auto &d = *card[r];
             const auto stream = streams.get(r);
             auto *partial = pair.partial(r);
-            check(hipMemcpyAsync(partial, d.input.ptr + j * words, words * sizeof(float),
-                                 hipMemcpyDeviceToDevice, stream));
+            auto load_partial = [&] {
+                check(hipMemcpyAsync(partial, d.input.ptr + j * words, words * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream));
+            };
+            load_partial();
             const core::DecodeNorm norm{d.injection.ptr, d.weight.ptr, d.state.ptr, d.norm.ptr,
                                         d.values.ptr, d.scales.ptr, shape.epsilon};
-            check(core::decode_sum_norm(r, pair.decode_port(r), partial, tokens, norm, stream));
-            // The fused path only reads partial, so the reference can reuse it.
+            // Reverse the order every other round so consecutive fused calls
+            // must advance their own sequences, including across wrap.
+            if (j % 2 == 0)
+                check(core::decode_sum_norm(r, pair.decode_port(r), partial, tokens, norm, stream));
             pair.submit_decode(r, words);
             for (unsigned t = 0; t < tokens; ++t) {
                 const unsigned i = full + t * shape.channels();
                 check(residual::inject_rms_norm_grouped(
                     shape, 1, d.injection.ptr + 4 * t, partial + t * shape.width, d.state.ptr + i,
                     d.weight.ptr, d.norm.ptr + i, {d.values.ptr + i, d.scales.ptr + i / 32}, stream));
+            }
+            if (j % 2) {
+                load_partial();
+                check(core::decode_sum_norm(r, pair.decode_port(r), partial, tokens, norm, stream));
             }
         }
     }
@@ -653,6 +664,16 @@ void check_tp_norm(unsigned tokens) {
     };
     for (unsigned r : {0u, 1u}) {
         check(hipSetDevice(r));
+        core::DecodeHeader header{};
+        check(hipMemcpy(&header, pair.decode_port(r).local, sizeof(header), hipMemcpyDeviceToHost));
+        for (unsigned t = 0; t < tokens; ++t) {
+            const unsigned seq = t ? header.extra_sequence[t - 1] : header.sequence;
+            if (seq != start + 2 * rounds)
+                throw std::runtime_error("TP2 sequence mismatch after wrap");
+            for (auto reader : header.reader_sequence[t])
+                if (reader != seq)
+                    throw std::runtime_error("TP2 reader sequence mismatch");
+        }
         compare(card[r]->state, full);
         compare(card[r]->norm, full);
         compare(card[r]->values, full);

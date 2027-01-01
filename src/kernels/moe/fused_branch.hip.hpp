@@ -552,6 +552,8 @@ __global__ __launch_bounds__(fused_threads, 1) void fused_decode_branch_kernel(F
                     }
                 }
                 p.local->sequence = seq;
+                for (auto &reader : p.local->reader_sequence[0])
+                    reader = seq;
             }
             __syncthreads();
         }

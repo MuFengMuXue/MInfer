@@ -8,12 +8,16 @@ namespace {
 using namespace quant;
 
 hipError_t project(Groups s, Weights w, Workspace tmp, unsigned tokens, bool verify, hipStream_t stream) {
-    if (verify && s.width == 2048 && tokens >= 2 && tokens <= 8 &&
+    if ((tokens == 1 || verify) && s.width == 2048 && tokens <= 8 &&
         w.key.layout.type == w.value.layout.type && dense_supported(w.key, tokens) &&
         dense_supported(w.value, tokens)) {
         auto status = quantize(tmp.embedding, tmp.x, tokens, s.width, stream);
         if (status != hipSuccess)
             return status;
+        if (tokens == 1) {
+            const MatmulTarget targets[]{{&w.key, tmp.key}, {&w.value, tmp.value}};
+            return matmul_shared(tmp.x, targets, 2, stream);
+        }
         return verify_shared({{&w.key, tmp.key}, {&w.value, tmp.value}}, tmp.x, tokens, stream);
     }
     auto status = project_repacked(w.key, tmp.embedding, tmp.x, tmp.key, tokens, stream);
@@ -39,20 +43,28 @@ hipError_t finish(Groups s, Weights w, History h, Workspace tmp, unsigned tokens
     auto status = project(s, w, tmp, tokens, snapshots.ring != nullptr, stream);
     if (status != hipSuccess)
         return status;
-    status = rms_norm(s, tokens, tmp.key, w.key_norm, tmp.normalized_key, stream);
-    if (status != hipSuccess)
-        return status;
-    status = rms_norm(s, tokens, residual, w.query_norm, tmp.query, stream);
-    if (status != hipSuccess)
-        return status;
-    gate_value<<<tokens * s.count, 64, 0, stream>>>(s, tmp.normalized_key, tmp.query, tmp.value,
-                                                    tmp.gate, tmp.gated);
-    status = hipGetLastError();
-    if (status != hipSuccess)
-        return status;
-    status = rms_norm(s, tokens, tmp.gated, w.conv_norm, tmp.normalized, stream);
-    if (status != hipSuccess)
-        return status;
+    if (s.width == 2048 && (tokens == 1 || snapshots.ring)) {
+        normalized_gate<<<tokens * s.count, 64, 0, stream>>>(
+            s, tmp.key, residual, tmp.value, w.key_norm, w.query_norm, w.conv_norm,
+            tmp.gate, tmp.gated, tmp.normalized);
+        if (auto error = hipGetLastError(); error != hipSuccess)
+            return error;
+    } else {
+        status = rms_norm(s, tokens, tmp.key, w.key_norm, tmp.normalized_key, stream);
+        if (status != hipSuccess)
+            return status;
+        status = rms_norm(s, tokens, residual, w.query_norm, tmp.query, stream);
+        if (status != hipSuccess)
+            return status;
+        gate_value<<<tokens * s.count, 64, 0, stream>>>(s, tmp.normalized_key, tmp.query, tmp.value,
+                                                        tmp.gate, tmp.gated);
+        status = hipGetLastError();
+        if (status != hipSuccess)
+            return status;
+        status = rms_norm(s, tokens, tmp.gated, w.conv_norm, tmp.normalized, stream);
+        if (status != hipSuccess)
+            return status;
+    }
     if (snapshots.ring && tokens > 1) {
         const size_t length = (h.taps - 1) * h.dilation;
         const size_t elements = length * s.channels();

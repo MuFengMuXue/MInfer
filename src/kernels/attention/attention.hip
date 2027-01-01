@@ -89,6 +89,8 @@ bool quantized_output_supported(const Options &options, const Cache &cache, unsi
     const bool window = s.window && s.window < cache.capacity;
     const bool tiled = !options.unit_score && (options.tiled_flash || s.block_key || s.block_value) &&
                        cache.capacity >= 512 && s.width == 256 && !window;
+    if (!options.unit_score && !window && cache.capacity < 512 && s.width == 256 && tokens <= 8)
+        return true;
     if (tokens == 1)
         return tiled && s.width % 128 == 0;
     const bool four_heads = tiled && (s.queries / s.kv_heads) % 4 == 0;
@@ -357,6 +359,14 @@ hipError_t append(Options options, Cache cache, Mask mask, unsigned position, un
         else if (cache.capacity >= 512)
             flash<8, Gated, MaxWidth, Window><<<grid, 512, 0, stream>>>(
                 cache, mask, query, in.query, position, position_device, output, options.unit_score);
+        else if (quant) {
+            if (Gated && (tokens > 1 || dynamic_position))
+                flash<1, true, 256, false, true, true><<<grid, 64, 0, stream>>>(
+                    cache, mask, query, in.query, position, position_device, output, false, output_quant);
+            else
+                flash<1, Gated, 256, false, false, true><<<grid, 64, 0, stream>>>(
+                    cache, mask, query, in.query, position, position_device, output, false, output_quant);
+        }
         else if (Gated && !Window && s.width == 256 && (tokens > 1 || dynamic_position))
             flash<1, true, 256, false, true><<<grid, 64, 0, stream>>>(
                 cache, mask, query, in.query, position, position_device, output, options.unit_score);

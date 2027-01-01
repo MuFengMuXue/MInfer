@@ -87,6 +87,8 @@ bool HybridRunner::build_decode_graph(Card &card, int rank, qsa::Selection selec
             card.scale_embedding(1, embedding_scale);
         }
         const auto steps = plan.steps();
+        const bool fuse_exchange = !draft && !card.fused_ready && shape.hidden == 2048 &&
+            fuse_tp_norm(pair, card.path.shape(), steps);
         const float *pending_block = nullptr;
         const uint16_t *pending_peer = nullptr;
         for (size_t si = 0; si < steps.size(); ++si) {
@@ -120,7 +122,7 @@ bool HybridRunner::build_decode_graph(Card &card, int rank, qsa::Selection selec
                 check(hipSetDevice(rank), rank, "select graph block device");
                 card.prepare_block(bs, ffn, 1, pending_block, pending_peer, [&] {
                     card.apply_ple_device(bs, state.ple, card.position_dev);
-                });
+                }, fuse_exchange && pending_block ? &pair : nullptr);
                 bool published = false;
                 if (ffn) {
                     published = card.feed_forward(bs, 1, pair.partial(rank), nullptr, false);
@@ -134,8 +136,10 @@ bool HybridRunner::build_decode_graph(Card &card, int rank, qsa::Selection selec
                 }
                 if (published)
                     throw std::runtime_error("unexpected peer publication in decode graph");
-                pair.submit_decode(rank, shape.hidden);
-                if (defer_decode_branch(step.spec, ffn, si, steps)) {
+                const bool defer = defer_decode_branch(step.spec, ffn, si, steps);
+                if (!fuse_exchange || !defer)
+                    pair.submit_decode(rank, shape.hidden);
+                if (defer) {
                     pending_block = pair.partial(rank);
                     pending_peer = nullptr;
                 } else {

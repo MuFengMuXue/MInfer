@@ -35,6 +35,20 @@ bool up_mixed_supported(Groups s, const quant::Binding &up, unsigned tokens) {
            reinterpret_cast<uintptr_t>(up.scales) % 2 == 0;
 }
 
+// First, post-PLE and final mixers have no pending branch to inject.
+static hipError_t normalize_decode(Groups s, unsigned tokens, float *state, const float *weight,
+                                   Workspace tmp, hipStream_t stream, bool fuse_norm) {
+    if (s.count == 4 && s.width == 2048 && s.valid(tokens) && state && weight && tmp.normalized &&
+        tmp.x.values && tmp.x.scales && !(reinterpret_cast<uintptr_t>(state) % 16) &&
+        !(reinterpret_cast<uintptr_t>(weight) % 16) && !(reinterpret_cast<uintptr_t>(tmp.normalized) % 16) &&
+        !(reinterpret_cast<uintptr_t>(tmp.x.values) % 4)) {
+        inject_normalize_decode<false><<<dim3(s.count, tokens), 512, 0, stream>>>(
+            s, nullptr, nullptr, state, weight, tmp.normalized, tmp.x, nullptr);
+        return hipGetLastError();
+    }
+    return rms_norm_quantize(s, tokens, state, weight, tmp.normalized, tmp.x, stream, fuse_norm);
+}
+
 hipError_t mix_verify(Groups s, unsigned tokens, Weights w, float *state, Workspace tmp, float *mixed,
                       float *injection, const float *previous, hipStream_t stream, bool fuse_norm) {
     using quant::Type;
@@ -43,22 +57,24 @@ hipError_t mix_verify(Groups s, unsigned tokens, Weights w, float *state, Worksp
         return hipErrorNotSupported;
     if (tokens < 2 || tokens > 8 || (previous && !injection))
         return hipErrorInvalidValue;
-    if (previous && !std::getenv("MINFER_INJECT_NORM") &&
+    if (!tmp.normalized_ready && !previous) {
+        const auto status = normalize_decode(s, tokens, state, w.norm, tmp, stream, fuse_norm);
+        if (status != hipSuccess)
+            return status;
+    } else if (!tmp.normalized_ready && !std::getenv("MINFER_INJECT_NORM") &&
         !std::getenv("MINFER_INJECT_NORM_SPLIT") && !std::getenv("MINFER_INJECT_NORM_MULTIWAVE") &&
         !(reinterpret_cast<uintptr_t>(previous) % 16) && !(reinterpret_cast<uintptr_t>(w.norm) % 16)) {
         inject_normalize_decode<<<dim3(s.count, tokens), 512, 0, stream>>>(
             s, injection, previous, state, w.norm, tmp.normalized, tmp.x, nullptr);
         if (auto status = hipGetLastError(); status != hipSuccess)
             return status;
-    } else {
+    } else if (!tmp.normalized_ready) {
         for (unsigned t = 0; t < tokens; ++t) {
             const quant::Activations x{tmp.x.values + t * 8192, tmp.x.scales + t * 256};
             auto *r = state + t * 8192;
             auto *norm = tmp.normalized + t * 8192;
-            const auto status = previous
-                ? inject_rms_norm_grouped(s, 1, injection + t * 4, previous + t * 2048,
-                                          r, w.norm, norm, x, stream)
-                : rms_norm_quantize(s, 1, r, w.norm, norm, x, stream, fuse_norm);
+            const auto status = inject_rms_norm_grouped(s, 1, injection + t * 4, previous + t * 2048,
+                                                        r, w.norm, norm, x, stream);
             if (status != hipSuccess)
                 return status;
         }
@@ -189,10 +205,14 @@ hipError_t mix(Groups s, unsigned tokens, Weights w, float *residual, Workspace 
             status = hipSuccess;
         }
     } else {
-        if (decode_fuse)
+        if (tmp.normalized_ready)
+            status = hipSuccess;
+        else if (decode_fuse)
             status = inject_rms_norm_grouped(s, tokens, previous_injection, previous_block, residual,
                                              w.norm, tmp.normalized, tmp.x, stream, nullptr,
                                              nullptr);
+        else if (tokens == 1)
+            status = normalize_decode(s, tokens, residual, w.norm, tmp, stream, fuse_norm);
         else
             status = rms_norm_quantize(s, tokens, residual, w.norm, tmp.normalized, tmp.x, stream,
                                        fuse_norm);

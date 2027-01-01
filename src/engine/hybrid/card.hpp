@@ -85,6 +85,17 @@ inline bool enabled(const char *name, bool default_value = false) {
     return true;
 }
 
+inline bool fuse_tp_norm(const core::Pair &pair, Groups groups, std::span<const model::LayerPlan> steps) {
+    if (!pair.p2p() || groups.width != 2048 || groups.count != 4 || !enabled("MINFER_TP_NORM", true) ||
+        !enabled("MINFER_RESIDUAL_DECODE_FUSED", true) || std::getenv("MINFER_INJECT_NORM") ||
+        std::getenv("MINFER_INJECT_NORM_SPLIT") || std::getenv("MINFER_INJECT_NORM_MULTIWAVE"))
+        return false;
+    for (const auto &step : steps)
+        if (step.spec.parallel_ffn || step.spec.residual != model::Residual::gated)
+            return false;
+    return true;
+}
+
 inline bool defer_decode_branch(const model::LayerSpec &spec, bool ffn, size_t si,
                                 std::span<const model::LayerPlan> steps) {
     if (spec.residual != model::Residual::gated)
@@ -177,7 +188,7 @@ struct HybridRunner::Card {
     // dependency identical for ordinary submission and graph capture.
     template <class ApplyPle>
     void prepare_block(const BoundStep &step, bool ffn, unsigned n, const float *previous,
-                       const uint16_t *peer, ApplyPle apply) {
+                       const uint16_t *peer, ApplyPle apply, core::Pair *exchange = nullptr) {
         if (!ffn && step.spec.ple)
             apply();
         bool quantize_next = !ffn;
@@ -185,7 +196,7 @@ struct HybridRunner::Card {
             moe::decode_select_shared_supported(step.moe, n, step.spec.top_k, path.shape().width) &&
             residual::decode_up_mixed_supported(path.shape(), step.ffn_mixer.up))
             quantize_next = true;
-        path.prepare(scratch, ffn ? step.ffn_mixer : step.attn_mixer, n, previous, peer, quantize_next);
+        path.prepare(scratch, ffn ? step.ffn_mixer : step.attn_mixer, n, previous, peer, quantize_next, exchange);
     }
 
     void scale_embedding(unsigned n, float scale);

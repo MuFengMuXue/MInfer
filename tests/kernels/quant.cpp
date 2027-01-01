@@ -1,4 +1,6 @@
 #include "runtime/device.hpp"
+#include "comm/pair.hpp"
+#include "engine/session.hpp"
 #include "models/blocks/qsa/qsa_block.hpp"
 #include <tuple>
 #include "models/blocks/common/scratch.hpp"
@@ -455,6 +457,80 @@ void check_draft_eh(Type type) {
 
 // Compare the short-context vectorized value loads with the one-row path.
 // Cross wave boundaries and the sixteen-position unroll with a partial tail.
+// Alternate standalone and fused transfers on the same mailbox across
+// sequence wrap. No stream drain between rounds, as in a captured graph.
+void check_tp_norm(unsigned tokens) {
+    constexpr Groups shape{2048, 4, 1e-6f};
+    const unsigned words = tokens * shape.width, full = words * 4;
+    engine::Streams streams;
+    core::Pair pair(Link::p2p, words, streams.array(), words);
+    struct Data {
+        Buffer<float> input, state, norm, weight, injection, scales;
+        Buffer<int8_t> values;
+        Data(unsigned n, unsigned words)
+            : input(words * 8), state(2 * n), norm(2 * n), weight(8192),
+              injection(n / 2048), scales(2 * n / 32), values(2 * n) {}
+    };
+    std::unique_ptr<Data> card[2];
+    auto samples = [](unsigned n, unsigned seed) {
+        std::vector<float> v(n);
+        for (auto &x : v) {
+            seed = seed * 1664525u + 1013904223u;
+            x = (int(seed >> 16) - 32768) * 0.00003f;
+        }
+        return v;
+    };
+    for (unsigned r : {0u, 1u}) {
+        check(hipSetDevice(r));
+        auto &d = card[r] = std::make_unique<Data>(full, words);
+        d->input.upload(samples(words * 8, 17 + r));
+        d->weight.upload(samples(8192, 18));
+        d->injection.upload(samples(tokens * 4, 19));
+        d->state.upload(std::vector<float>(2 * full));
+        core::DecodeHeader header{};
+        header.sequence = UINT32_MAX - 3;
+        std::fill_n(header.extra_sequence, 7, header.sequence);
+        std::fill_n(header.readers, 8, UINT32_MAX - 3);
+        check(hipMemcpy(pair.decode_port(r).local, &header, sizeof(header), hipMemcpyHostToDevice));
+    }
+    for (unsigned j = 0; j < 8; ++j) {
+        for (unsigned r : {0u, 1u}) {
+            check(hipSetDevice(r));
+            auto &d = *card[r];
+            const auto stream = streams.get(r);
+            auto *partial = pair.partial(r);
+            check(hipMemcpyAsync(partial, d.input.ptr + j * words, words * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream));
+            const core::DecodeNorm norm{d.injection.ptr, d.weight.ptr, d.state.ptr, d.norm.ptr,
+                                        d.values.ptr, d.scales.ptr, shape.epsilon};
+            check(core::decode_sum_norm(r, pair.decode_port(r), partial, tokens, norm, stream));
+            // The fused path only reads partial, so the reference can reuse it.
+            pair.submit_decode(r, words);
+            for (unsigned t = 0; t < tokens; ++t) {
+                const unsigned i = full + t * shape.channels();
+                check(residual::inject_rms_norm_grouped(
+                    shape, 1, d.injection.ptr + 4 * t, partial + t * shape.width, d.state.ptr + i,
+                    d.weight.ptr, d.norm.ptr + i, {d.values.ptr + i, d.scales.ptr + i / 32}, stream));
+            }
+        }
+    }
+    streams.synchronize();
+    pair.check_decode();
+    auto compare = [](auto &buffer, unsigned n) {
+        const auto v = buffer.read(2 * n);
+        if (std::memcmp(v.data(), v.data() + n, n * sizeof(v[0])))
+            throw std::runtime_error("TP2 fused normalization mismatch");
+    };
+    for (unsigned r : {0u, 1u}) {
+        check(hipSetDevice(r));
+        compare(card[r]->state, full);
+        compare(card[r]->norm, full);
+        compare(card[r]->values, full);
+        compare(card[r]->scales, full / 32);
+        card[r].reset();
+    }
+}
+
 void check_short_flash() {
     constexpr unsigned capacity = 511, dim = 256, heads = 8, width = heads * dim;
     const attention::Options options{{64, 1000000.f, 1e-6f}};
@@ -481,12 +557,14 @@ void check_short_flash() {
     for (unsigned i = 0; i < capacity; ++i)
         ids[i] = i;
     positions.upload(ids);
-    auto append = [&](unsigned pos, unsigned n, float *dst, bool dynamic = false) {
+    Buffer<int8_t> ref_values(8 * width), fused_values(8 * width);
+    Buffer<float> ref_scales(8 * width / 32), fused_scales(8 * width / 32);
+    auto append = [&](unsigned pos, unsigned n, float *dst, bool dynamic = false, Activations x = {}) {
         attention::Input input{q.ptr + 2 * pos * width, kv.ptr + pos * dim,
                                kv.ptr + (capacity + pos) * dim, norm.ptr, norm.ptr};
         check(attention::append(options, cache, {}, dynamic ? 0 : pos, n,
                                 attention::QueryLayout::sigmoid_gate, input, {queries.ptr, qs.ptr},
-                                dst, nullptr, {}, dynamic ? positions.ptr + pos : nullptr));
+                                dst, nullptr, x, dynamic ? positions.ptr + pos : nullptr));
     };
     for (unsigned pos = 0; pos < capacity;) {
         const unsigned n = std::min(8u, capacity - pos);
@@ -504,6 +582,18 @@ void check_short_flash() {
         const auto decoded = output.read(n * width);
         if (std::memcmp(expected.data(), decoded.data(), n * width * sizeof(float)))
             throw std::runtime_error("device-position Flash differs at position " + std::to_string(pos));
+        check(quantize(output.ptr, {ref_values.ptr, ref_scales.ptr}, n, width, nullptr));
+        auto compare = [&](unsigned rows, bool dynamic) {
+            check(hipMemset(fused_values.ptr, 0xff, rows * width));
+            check(hipMemset(fused_scales.ptr, 0xff, rows * width / 32 * sizeof(float)));
+            append(pos, rows, output.ptr, dynamic, {fused_values.ptr, fused_scales.ptr});
+            if (ref_values.read(rows * width) != fused_values.read(rows * width) ||
+                ref_scales.read(rows * width / 32) != fused_scales.read(rows * width / 32))
+                throw std::runtime_error("short Flash quantization differs at " + std::to_string(pos));
+        };
+        compare(1, false);
+        compare(1, true);
+        compare(n, true);
         pos += n;
     }
 }
@@ -739,6 +829,11 @@ int main(int argc, char **argv) {
         check_tile<Type::q8, 4>();
         if (argc == 1)
             return 0;
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-tp-norm") {
+            for (unsigned n : {1u, 2u, 5u, 8u})
+                check_tp_norm(n);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-hc") {
             for (auto type : {Type::q8, Type::iq4})
                 for (unsigned n = 2; n <= 8; ++n) {

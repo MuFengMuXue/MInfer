@@ -10,6 +10,53 @@ namespace minfer::ple {
 namespace {
 using namespace quant;
 
+__device__ float gate_factor(float dot) {
+    const float root = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+    const float score = dot == 0 ? 0 : copysignf(root, dot);
+    return 1.f / (1.f + expf(-score));
+}
+
+// One wave owns a whole group. Preserve the strided 32-element chains
+// and the wave reductions used by rms_norm and gate_value.
+__global__ void normalized_gate(Groups s, const float *key, const float *query, const float *value,
+                                const float *kn, const float *qn, const float *cn,
+                                float *gate, float *gated, float *normalized) {
+    constexpr unsigned width = 2048;
+    const unsigned base = blockIdx.x * width + threadIdx.x;
+    const unsigned weight = blockIdx.x % s.count * width + threadIdx.x;
+    const unsigned v = blockIdx.x / s.count * width + threadIdx.x;
+    float ks = 0, qs = 0;
+#pragma unroll
+    for (unsigned i = 0; i < width; i += 64) {
+        const float k = key[base + i], q = query[base + i];
+        ks = fmaf(k, k, ks);
+        qs = fmaf(q, q, qs);
+    }
+    const float ki = rsqrtf(wave_sum(ks) / width + s.epsilon);
+    const float qi = rsqrtf(wave_sum(qs) / width + s.epsilon);
+    float dot = 0;
+#pragma unroll
+    for (unsigned i = 0; i < width; i += 64) {
+        const float k = key[base + i] * ki * kn[weight + i];
+        const float q = query[base + i] * qi * qn[weight + i];
+        dot = fmaf(k, q, dot);
+    }
+    const float factor = gate_factor(wave_sum(dot) * rsqrtf(float(width)));
+    if (!threadIdx.x)
+        gate[blockIdx.x] = factor;
+    float vs = 0, g[width / 64];
+#pragma unroll
+    for (unsigned j = 0; j < width / 64; ++j) {
+        g[j] = factor * value[v + 64 * j];
+        vs = fmaf(g[j], g[j], vs);
+        gated[base + 64 * j] = g[j];
+    }
+    const float vi = rsqrtf(wave_sum(vs) / width + s.epsilon);
+#pragma unroll
+    for (unsigned j = 0; j < width / 64; ++j)
+        normalized[base + 64 * j] = g[j] * vi * cn[weight + 64 * j];
+}
+
 __global__ void gate_value(Groups s, const float *key, const float *query, const float *value,
                            float *gate, float *gated) {
     const unsigned base = blockIdx.x * s.width;
@@ -17,9 +64,7 @@ __global__ void gate_value(Groups s, const float *key, const float *query, const
     for (unsigned i = threadIdx.x; i < s.width; i += 64)
         dot += key[base + i] * query[base + i];
     dot = wave_sum(dot) * rsqrtf(float(s.width));
-    const float root = sqrtf(fmaxf(fabsf(dot), 1e-6f));
-    const float score = dot == 0 ? 0 : copysignf(root, dot);
-    const float factor = 1.f / (1.f + expf(-score));
+    const float factor = gate_factor(dot);
     if (threadIdx.x == 0)
         gate[blockIdx.x] = factor;
     const unsigned start = blockIdx.x / s.count * s.width;

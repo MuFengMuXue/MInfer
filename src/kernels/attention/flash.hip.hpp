@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/attention/flash_common.hip.hpp"
+#include "kernels/quant/activation.hip.hpp"
 
 namespace minfer::attention {
 namespace {
@@ -19,9 +20,11 @@ __device__ float dot(Q8 query, size_t q, Q8 key, size_t k, unsigned blocks) {
 // states cross wave boundaries, so no context-sized score buffer is needed.
 // The running maximum rescales both the denominator and the weighted values.
 template <unsigned Waves, bool Gated, unsigned MaxWidth = 256, bool Window = false,
-          bool Packed = false>
+          bool Packed = false, bool QuantOut = false>
 __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigned position,
-                      const unsigned *position_device, float *output, bool unit_score) {
+                      const unsigned *position_device, float *output, bool unit_score,
+                      quant::Activations out_quant = {}) {
+    static_assert(!QuantOut || (Waves == 1 && MaxWidth == 256 && !Window));
     const auto &s = cache.heads;
     constexpr unsigned parts = MaxWidth / 64;
     const unsigned t = blockIdx.y, h = blockIdx.x, lane = threadIdx.x % 64, wave = threadIdx.x / 64;
@@ -145,9 +148,27 @@ __global__ void flash(Cache cache, Mask mask, Q8 query, const float *qg, unsigne
     for (unsigned part = 0; part < parts; ++part) {
         const unsigned i = Packed ? lane * 4 + part : part * 64 + lane;
         if (i < s.width) {
-            output[row * s.width + i] =
-                apply_gate<Gated>(denom ? accum[part] / denom : 0.f, qg, row, s.width, i);
+            const auto y = apply_gate<Gated>(denom ? accum[part] / denom : 0.f, qg, row, s.width, i);
+            output[row * s.width + i] = y;
+            if constexpr (QuantOut && !Packed)
+                quant::quantize_value(y, out_quant, row * 256 + i);
+            if constexpr (QuantOut && Packed)
+                accum[part] = y;
         }
+    }
+    if constexpr (QuantOut && Packed) {
+        // Eight adjacent lanes own one Q8 block, four contiguous values each.
+        float peak = fmaxf(fmaxf(fabsf(accum[0]), fabsf(accum[1])),
+                           fmaxf(fabsf(accum[2]), fabsf(accum[3])));
+#pragma unroll
+        for (int offset = 4; offset; offset /= 2)
+            peak = fmaxf(peak, __shfl_xor(peak, offset, 8));
+        const float scale = peak / 127.f;
+        if (!(lane % 8))
+            out_quant.scales[row * 8 + lane / 8] = scale;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            out_quant.values[row * 256 + lane * 4 + j] = scale == 0 ? 0 : int8_t(roundf(accum[j] / scale));
     }
 }
 } // namespace

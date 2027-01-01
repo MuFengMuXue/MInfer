@@ -89,7 +89,7 @@ bool verify_qsa(Linear batch, Scratch tmp, attention::Options options, attention
     const bool together = !index.state.raw && cache.capacity < 512;
     const unsigned step = together ? n : 1;
     attention::Q8 query{tmp.take<int8_t>(step * width), tmp.take<uint16_t>(step * width / 32)};
-    const bool fused = step == 1 && attention::quantized_output_supported(options, cache, 1);
+    const bool fused = attention::quantized_output_supported(options, cache, step);
     for (unsigned i = 0; i < n; i += step) {
         auto work = tmp;
         const auto *pos = position_device ? position_device + i : nullptr;

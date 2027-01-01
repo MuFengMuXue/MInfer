@@ -1,5 +1,6 @@
 #include "models/blocks/residual/path.hpp"
 #include "runtime/device.hpp"
+#include "comm/pair.hpp"
 #include "kernels/embedding/embedding.hpp"
 #include "kernels/sampling/sampling.hpp"
 #include <algorithm>
@@ -64,9 +65,26 @@ void ResidualPath::embed_device(const quant::Binding &table, const uint32_t *tok
     }
 }
 
+static bool exchange_norm(core::Pair &pair, int rank, Groups s, unsigned tokens,
+                          const float *injection, const float *weight, float *state,
+                          residual::Workspace work, hipStream_t stream) {
+    if (s.width == 2048 && s.count == 4) {
+        const core::DecodeNorm norm{injection, weight, state, work.normalized,
+                                    work.x.values, work.x.scales, s.epsilon};
+        auto status = core::decode_sum_norm(rank, pair.decode_port(rank), pair.partial(rank),
+                                            tokens, norm, stream);
+        if (status != hipErrorNotSupported) {
+            check(status, rank, "decode exchange and normalization");
+            return true;
+        }
+    }
+    pair.submit_decode(rank, tokens * s.width);
+    return false;
+}
+
 void ResidualPath::normalize(Scratch tmp, residual::Weights w, unsigned start, unsigned n,
                              bool final, const float *previous, const uint16_t *previous_peer,
-                             bool quantize_next) {
+                             bool quantize_next, core::Pair *exchange) {
     if (!n || start > capacity || n > capacity - start || !w.norm)
         throw std::invalid_argument("invalid residual normalization");
     auto *rows = state + start * groups.channels();
@@ -102,6 +120,10 @@ void ResidualPath::normalize(Scratch tmp, residual::Weights w, unsigned start, u
                              tmp.take(n * w.down.layout.rows), tmp.take(n * low),
                              ready.values ? nullptr : tmp.take(full), ready, low_x, inv,
                              decode_up, next_input};
+    if (exchange && exchange_norm(*exchange, rank, groups, n, injection, w.norm, rows, work, stream)) {
+        previous = nullptr;
+        work.normalized_ready = true;
+    }
     check(residual::mix(groups, n, w, rows, work, input_, final ? nullptr : injection,
                         stream, fuse_norm, previous ? injection : nullptr, previous, previous_peer),
           rank, "residual mix");
@@ -112,12 +134,12 @@ void ResidualPath::normalize(Scratch tmp, residual::Weights w, unsigned start, u
 }
 
 void ResidualPath::prepare(Scratch tmp, residual::Weights weights, unsigned n, const float *previous,
-                           const uint16_t *previous_peer, bool quantize_next) {
-    normalize(tmp, weights, 0, n, false, previous, previous_peer, quantize_next);
+                           const uint16_t *previous_peer, bool quantize_next, core::Pair *exchange) {
+    normalize(tmp, weights, 0, n, false, previous, previous_peer, quantize_next, exchange);
 }
 
 void ResidualPath::prepare_rows(Scratch tmp, residual::Weights weights, unsigned n,
-                                const float *previous, bool quantize_next, bool verify) {
+                                const float *previous, bool quantize_next, bool verify, core::Pair *exchange) {
     if (!n || n > batch_ready_.size() || n > capacity || !weights.norm)
         throw std::invalid_argument("invalid batch residual normalization");
     batch_ready_.fill({});
@@ -139,6 +161,9 @@ void ResidualPath::prepare_rows(Scratch tmp, residual::Weights weights, unsigned
         residual::Workspace batch{work.activations(n * full), work.take(n * full),
                                   work.take(n * weights.down.layout.rows), nullptr, nullptr};
         batch.next_input = decode_buf;
+        if (exchange)
+            batch.normalized_ready = exchange_norm(*exchange, rank, groups, n, injection, weights.norm,
+                                                    state, batch, stream);
         check(residual::mix_verify(groups, n, weights, state, batch, input_, injection,
                                    previous, stream, fuse_norm), rank, "verification HC mixer");
         for (unsigned i = 0; i < n; ++i) {
@@ -148,6 +173,8 @@ void ResidualPath::prepare_rows(Scratch tmp, residual::Weights weights, unsigned
         }
         return;
     }
+    if (exchange)
+        exchange->submit_decode(rank, n * groups.width);
     for (unsigned row = 0; row < n; ++row) {
         float *rows = state + size_t(row) * groups.channels();
         float *mixed = input_ + size_t(row) * groups.width;

@@ -20,6 +20,7 @@ struct Workspace {
     // Decode-only fused HC Up + collapse (+ optional attention input quantize).
     bool decode_up{};
     quant::Activations next_input{};
+    bool normalized_ready{}; // mailbox already updated state, normalized and x
 };
 
 // Fused TP2 injection update + next grouped RMSNorm + grouped quantization.

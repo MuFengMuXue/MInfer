@@ -15,8 +15,9 @@ struct alignas(128) DecodeHeader {
     // The error latch is shared so a timeout stops all subsequent rows.
     unsigned extra_ready[7][2];
     unsigned extra_sequence[7];
+    unsigned readers[8]; // four local HC consumers per stripe
 };
-static_assert(sizeof(DecodeHeader) == 128);
+static_assert(sizeof(DecodeHeader) == 256);
 
 struct DecodePort {
     DecodeHeader *storage{};
@@ -27,6 +28,17 @@ struct DecodePort {
 constexpr size_t decode_bytes(unsigned width) {
     return sizeof(DecodeHeader) + 2 * size_t(width) * sizeof(float);
 }
+
+struct DecodeNorm {
+    const float *injection, *weight;
+    float *state, *normalized;
+    int8_t *values;
+    float *scales;
+    float epsilon;
+};
+
+hipError_t decode_sum_norm(unsigned rank, DecodePort port, float *partial, unsigned tokens,
+                           DecodeNorm norm, hipStream_t stream);
 
 bool decode_enabled();
 hipError_t decode_sum(unsigned rank, DecodePort port, float *partial, unsigned width,

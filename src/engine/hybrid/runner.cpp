@@ -472,6 +472,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
         replay_verify(positions, inputs, ple_rows))
         return;
     const bool paired_hc = causal && enabled("MINFER_MTP_HC", true);
+    const bool fuse_exchange = capturing && mailbox && paired_hc && shape.hidden == 2048 &&
+        fuse_tp_norm(exchange, cards[first]->path.shape(), plan.steps());
     const bool verify_gdn = causal && enabled("MINFER_MTP_GDN", true);
     const bool verify_moe = causal && enabled("MINFER_MTP_MOE", true);
     const bool shared_q8 = causal && enabled("MINFER_MTP_GEMV", true);
@@ -523,7 +525,8 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                 const auto &bound = card.bound.at(si);
                 card.path.prepare_rows(card.scratch,
                                        ffn ? bound.ffn_mixer : bound.attn_mixer, B,
-                                       pending_block[r], true, paired_hc);
+                                       pending_block[r], true, paired_hc,
+                                       fuse_exchange && pending_block[r] ? &exchange : nullptr);
             }
             const std::array<float *, 2> out_ptr = {exchange.partial(0), exchange.partial(1)};
             for (int r = first; r < end; ++r) {
@@ -600,12 +603,12 @@ void HybridRunner::run_rows(std::span<const unsigned> slots, std::span<const uns
                         throw std::runtime_error("unexpected peer publication in batch decode");
                 }
             }
-            if (capturing)
-                exchange.submit_decode(capture_rank, B * shape.hidden);
-            else
-                exchange.reduce(B * shape.hidden, mailbox, {}, !mailbox);
             const bool defer_now = spec.residual == model::Residual::gated &&
                                    defer_decode_branch(spec, ffn, si, steps);
+            if (!capturing)
+                exchange.reduce(B * shape.hidden, mailbox, {}, !mailbox);
+            else if (!fuse_exchange || !defer_now)
+                exchange.submit_decode(capture_rank, B * shape.hidden);
             if (defer_now) {
                 pending_block = {out_ptr[0], out_ptr[1]};
             } else {

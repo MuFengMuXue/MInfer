@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/norm/norm.hpp"
+#include "kernels/residual/decode_norm.hip.hpp"
 #include "kernels/quant/activation.hip.hpp"
 #include "kernels/common/reduction.hip.hpp"
 #include "kernels/common/bf16.hip.hpp"
@@ -312,6 +313,7 @@ void inject_normalize_grouped_split(Groups s, unsigned tokens,
 // Token-major for verification, equivalent to grouped layout for a single token.
 // Eight waves update four channels per lane. Only the sum of squares needs
 // the original wave's strided order, so share the updated row for that pass.
+template<bool Inject = true>
 __global__ __launch_bounds__(512)
 void inject_normalize_decode(Groups s, const float *__restrict__ injection,
                               const float *__restrict__ block, float *__restrict__ residual,
@@ -319,59 +321,20 @@ void inject_normalize_decode(Groups s, const float *__restrict__ injection,
                               quant::Activations x, float *inv_out) {
     constexpr unsigned width = 2048;
     const unsigned t = blockIdx.y;
-    injection += t * 4;
-    block += t * width;
     residual += t * 4 * width;
     output += t * 4 * width;
     x.values += t * 4 * width;
     x.scales += t * 4 * width / 32;
-    __shared__ float4 updated[width / 4];
-    __shared__ float inverse;
     const unsigned tid = threadIdx.x, group = blockIdx.x;
     const unsigned i = group * (width / 4) + tid;
-    const float coeff = 2.f * (1.f / (1.f + expf(-injection[group])));
     const float4 w = reinterpret_cast<const float4 *>(weight)[i];
-    const float4 v = reinterpret_cast<float4 *>(residual)[i] +
-                     coeff * reinterpret_cast<const float4 *>(block)[tid];
-    reinterpret_cast<float4 *>(residual)[i] = v;
-    updated[tid] = v;
-    __syncthreads();
-    if (tid < 64) {
-        float squares = 0;
-#pragma unroll
-        for (unsigned j = 0; j < width / 64; ++j) {
-            const float value = reinterpret_cast<const float *>(updated)[tid + j * 64];
-            squares = fmaf(value, value, squares);
-        }
-        const float inv = rsqrtf(wave_sum(squares) / s.width + s.epsilon);
-        if (!tid) {
-            inverse = inv;
-            if (inv_out)
-                inv_out[t * 4 + group] = inv;
-        }
+    float4 v = reinterpret_cast<const float4 *>(residual)[i];
+    if constexpr (Inject) {
+        const float coeff = 2.f * (1.f / (1.f + expf(-injection[t * 4 + group])));
+        v += coeff * reinterpret_cast<const float4 *>(block + t * width)[tid];
+        reinterpret_cast<float4 *>(residual)[i] = v;
     }
-    __syncthreads();
-    const float4 y = v * inverse * w;
-    reinterpret_cast<float4 *>(output)[i] = y;
-
-    // Eight neighboring lanes own one 32-value quantization block.
-    float peak = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
-#pragma unroll
-    for (unsigned offset = 4; offset; offset >>= 1)
-        peak = fmaxf(peak, __shfl_xor(peak, offset, 8));
-    const float scale = peak / 127.f;
-    if (i % 8 == 0)
-        x.scales[i / 8] = scale;
-    uint32_t word = 0;
-    if (scale != 0) {
-        const float values[] = {y.x, y.y, y.z, y.w};
-#pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const int8_t q = int8_t(roundf(values[j] / scale));
-            word |= uint32_t(uint8_t(q)) << (8 * j);
-        }
-    }
-    reinterpret_cast<uint32_t *>(x.values)[i] = word;
+    normalize_group(v, w, s.epsilon, i, output, x, inv_out ? inv_out + t * 4 + group : nullptr);
 }
 } // namespace
 } // namespace minfer::residual

@@ -57,7 +57,7 @@ __device__ __forceinline__ void load_keys(const uint16_t *pooled, unsigned first
 
 // Each 16-lane row reuses one query across Keys pooled keys. Fold XOR 32
 // and 16 locally, preserving both the two-term FMA and the reduction order.
-template <bool KeepInWave = false, unsigned Keys>
+template <unsigned Keys>
 __device__ __forceinline__ void score_row(const float (&k)[Keys][8], Workspace tmp, unsigned t,
                                           unsigned first, unsigned complete, unsigned stride,
                                           unsigned width) {
@@ -78,10 +78,6 @@ __device__ __forceinline__ void score_row(const float (&k)[Keys][8], Workspace t
             x += dpp_source<0x4e>(x);
             x += dpp_source<0xb1>(x);
             sum[j] += fmaxf(0.f, x);
-            // Keep the final DPP add and head accumulation before the
-            // lane-zero store branch. The empty constraint emits no instruction.
-            if constexpr (KeepInWave)
-                asm("" : "+v"(sum[j]));
         }
     }
 #pragma unroll
@@ -127,7 +123,7 @@ __global__ void score_shared_keys(const uint16_t *pooled, Workspace tmp, unsigne
     for (unsigned t = base; t < last; ++t) {
         const unsigned complete = (position + t + 1) / 4;
         if (start < complete && complete > limit)
-            score_row<Packed>(k, tmp, t, first, complete, stride, width);
+            score_row(k, tmp, t, first, complete, stride, width);
     }
 }
 

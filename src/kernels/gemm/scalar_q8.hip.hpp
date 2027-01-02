@@ -1,7 +1,6 @@
 #pragma once
 
 #include "kernels/gemm/repacked.hip.hpp"
-#include "kernels/gemm/scalar_q8_gfx906.hip.hpp"
 
 namespace minfer::quant::repacked {
 // Transpose 16-byte pieces for coalesced lane-per-row reads. Keep the resident
@@ -47,77 +46,114 @@ __global__ void transpose_q8(WRow w, uint4 *payload, uint16_t *scales) {
     }
 }
 
+// gfx906 wave64: 64 rows x 32 tokens. The caller provides a full tile,
+// contiguous transposed Q8 payload + fp16 scales and a multiple of 128 in K.
+struct Q8Stripe {
+    int __attribute__((ext_vector_type(4))) q[4];
+    uint16_t d[2];
+};
+
+__device__ __forceinline__ void q8_dot_pair(const Q8Stripe &current, const int8_t *x, const float *xs,
+                                            unsigned token, unsigned tokens, unsigned b, unsigned nb,
+                                            int &hint, float (&acc)[32]) {
+    constexpr int T = 32;
+    using Word16 = int __attribute__((ext_vector_type(16)));
+    using Scale2 = float __attribute__((ext_vector_type(2)));
+    const unsigned pos = (nb / 4 * tokens + token) * 128 + nb % 4 * 32 + (threadIdx.x % 32) * 128 +
+                         ((threadIdx.x % 64) / 32) * 32;
+    // Consume the first prefetched word via the scalar path. The remaining
+    // lanes warm cache lines for the upcoming scalar reads.
+    const int val = __builtin_amdgcn_readfirstlane(hint);
+    hint = *reinterpret_cast<const int *>(x + pos);
+    float d[2] = {fp16(current.d[0]), fp16(current.d[1])};
+    for (int l = 0; l < 2; l++)
+        d[l] = __builtin_canonicalizef(d[l]);
+    const unsigned base = (b / 4 * tokens + token) * 4 + b % 4;
+    const auto *values = reinterpret_cast<const Word16 *>(x + 32 * base);
+    const auto *scales = reinterpret_cast<const Scale2 *>(xs + base);
+    struct Pair {
+        Word16 q[2];
+        Scale2 d[2];
+    };
+    auto fetch = [&](int j) {
+        Pair p;
+        for (int u = 0; u < 2; u++) {
+            p.q[u] = values[(j + u) * 2];
+            p.d[u] = scales[(j + u) * 2];
+        }
+        return p;
+    };
+    Pair pending = fetch(0);
+    auto do_fetch = [&](int j) {
+        if (j + 2 < T) {
+            __builtin_amdgcn_sched_barrier(0);
+            pending = fetch(j + 2);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+#pragma unroll
+    for (int j = 0; j < T; j += 2) {
+        __builtin_amdgcn_sched_barrier(0);
+        const Pair cur = pending;
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+#pragma unroll
+            for (int l = 0; l < 2; l++) {
+                int sum = 0;
+#pragma unroll
+                for (int h = 0; h < 8; h++) {
+                    sum = __builtin_amdgcn_sdot4(
+                        ((j == 0 && u == 0 && h == 0 && l == 0) ? val : cur.q[u][8 * l + h]),
+                        current.q[2 * l + h / 4][h % 4], sum, false);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                acc[j + u] += float(sum) * (cur.d[u][l] * d[l]);
+                if (u == 0 && l == 0)
+                    do_fetch(j);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void q8_scalar_hip(const WRow &w, const int8_t *x, const float *xs,
                                              unsigned row, unsigned token, unsigned tokens,
                                              float (&acc)[32]) {
-    constexpr int T = 32;
+    // The transpose packs 32 payload bytes and a 2-byte scale per block
+    // in separate planes. The whitelisted shapes fit this 32-bit range.
+    auto buf = __builtin_amdgcn_make_buffer_rsrc(const_cast<char *>(w.payload), 0,
+                                                 w.rows * w.blocks * 34, 0x20000);
     const unsigned lane = threadIdx.x % 64;
-    using Word4 = int __attribute__((ext_vector_type(4)));
-    using Word16 = int __attribute__((ext_vector_type(16)));
-    using Scale2 = float __attribute__((ext_vector_type(2)));
-    struct Weights {
-        Word4 q[4];
-        uint16_t d[2];
-    };
+    const unsigned wo = (row & ~63u) * w.blocks * 32 + lane * 16;
+    const unsigned so = w.rows * w.blocks * 32 + ((row & ~63u) * w.blocks + lane) * 2;
     auto load = [&](unsigned b) {
-        Weights p;
+        Q8Stripe p;
 #pragma unroll
         for (int i = 0; i < 4; i++)
-            p.q[i] = reinterpret_cast<const Word4 *>(
-                w.payload)[(row & ~63u) * w.blocks * 2 + (2 * b + i) * 64 + lane];
+            p.q[i] = __builtin_amdgcn_raw_buffer_load_b128(buf, wo + 1024 * i, b * 2048, 0);
 #pragma unroll
         for (int i = 0; i < 2; i++)
-            p.d[i] = w.scales[(row & ~63u) * w.blocks + (b + i) * 64 + lane];
+            p.d[i] = __builtin_amdgcn_raw_buffer_load_b16(buf, so + 128 * i, b * 128, 0);
         return p;
     };
-
-    Weights next = load(0);
-#pragma unroll 1
-    for (unsigned b = 0; b < w.blocks; b += 2) {
-        if (b + 2 < w.blocks) {
-            // Touch the next activation lines through the vector cache ahead
-            // of scalar reads. The two half waves cover the two K blocks.
-            const unsigned i = ((b + 2) / 4 * tokens + token + lane % T) * 4 + (b + 2) % 4;
-            int hint = *reinterpret_cast<const int *>(x + 32 * i + (lane / T) * 32);
-            asm volatile("" ::"v"(hint));
-        }
-        const Weights current = next;
-        if (b + 2 < w.blocks)
-            next = load(b + 2);
-        float d[2] = {fp16(current.d[0]), fp16(current.d[1])};
-        const unsigned base = (b / 4 * tokens + token) * 4 + b % 4;
-        const auto *values = reinterpret_cast<const Word16 *>(x + 32 * base);
-        const auto *scales = reinterpret_cast<const Scale2 *>(xs + base);
-        struct Pair {
-            Word16 q[2];
-            Scale2 d[2];
-        };
-        auto fetch = [&](int j) {
-            Pair p;
+    int hint = *reinterpret_cast<const int *>(x + 128 * (token + lane % 32) + 32 * (lane / 32));
+    // Alternate the weight buffers to avoid copying live VGPRs at the loop edge.
+    Q8Stripe w0 = load(0), w1{};
+    const unsigned end = w.blocks;
+    for (unsigned off = 0; off < end; off += 4) {
 #pragma unroll
-            for (int u = 0; u < 2; u++) {
-                p.q[u] = values[(j + u) * 2];
-                p.d[u] = scales[(j + u) * 2];
-            }
-            return p;
-        };
-        Pair pending = fetch(0);
-#pragma unroll
-        for (int j = 0; j < T; j += 2) {
-            const Pair cur = pending;
-            if (j + 2 < T)
-                pending = fetch(j + 2);
-#pragma unroll
-            for (int u = 0; u < 2; u++) {
-#pragma unroll
-                for (int l = 0; l < 2; l++) {
-                    int sum = 0;
-#pragma unroll
-                    for (int h = 0; h < 8; h++)
-                        sum = __builtin_amdgcn_sdot4(cur.q[u][8 * l + h],
-                                                     current.q[2 * l + h / 4][h % 4], sum, false);
-                    acc[j + u] += float(sum) * (cur.d[u][l] * d[l]);
-                }
+        for (unsigned half = 0; half < 2; ++half) {
+            // Keep each half in its own basic block. Otherwise LLVM can coalesce
+            // both halves' scale reads and spill the scalar register file.
+            if (off + 2 * half >= end)
+                continue;
+            if (half == 0) {
+                const unsigned nb = (off + 2 < end) ? off + 2 : 0;
+                w1 = load(nb);
+                q8_dot_pair(w0, x, xs, token, tokens, off, nb, hint, acc);
+            } else {
+                const unsigned nb = (off + 4 < end) ? off + 4 : 0;
+                w0 = load(nb);
+                q8_dot_pair(w1, x, xs, token, tokens, off + 2, nb, hint, acc);
             }
         }
     }
@@ -127,7 +163,7 @@ inline constexpr unsigned local_q8_row_blocks = 8; // 2048 rows per grid.z slice
 
 // A wave accumulates 64 rows by 32 tokens. Scalar activation loads are
 // shared by all lanes. Local projections share cache lines across four waves.
-template <bool Scheduled, bool PeerBf16 = false, bool StreamOutput = false>
+template <bool PeerBf16 = false, bool StreamOutput = false>
 __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
     WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
     float *__restrict__ out, unsigned tokens, uint16_t *__restrict__ peer = nullptr) {
@@ -147,12 +183,7 @@ __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
     }
     float acc[T]{};
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
-    if constexpr (Scheduled)
-        q8_gfx906(w, x, xs, row, token, tokens, acc);
-    else
-#endif
-        q8_scalar_hip(w, x, xs, row, token, tokens, acc);
+    q8_scalar_hip(w, x, xs, row, token, tokens, acc);
 
 #pragma unroll
     for (int j = 0; j < T; j++) {
@@ -170,7 +201,6 @@ __global__ __launch_bounds__(PeerBf16 ? 128 : 256, 2) void dense_q8_scalar(
 
 // General row-sliced variant: local FP32 partial plus BF16 peer inbox write.
 // Keeps the same 32-token tiles and row ownership as dense_q8_scalar.
-template <bool Scheduled>
 __global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer(
     WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
     float *__restrict__ out, unsigned tokens, uint16_t *__restrict__ peer) {
@@ -182,12 +212,7 @@ __global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer(
     const unsigned token = blockIdx.y * T;
     float acc[T]{};
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
-    if constexpr (Scheduled)
-        q8_gfx906(w, x, xs, row, token, tokens, acc);
-    else
-#endif
-        q8_scalar_hip(w, x, xs, row, token, tokens, acc);
+    q8_scalar_hip(w, x, xs, row, token, tokens, acc);
 
 #pragma unroll
     for (int j = 0; j < T; j++) {
@@ -199,7 +224,6 @@ __global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer(
 
 // Same row-sliced schedule with an FP32 peer inbox for models that cannot
 // exchange BF16 partials across the post-norm boundary.
-template <bool Scheduled>
 __global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer_f32(
     WRow w, const int8_t *__restrict__ x, const float *__restrict__ xs,
     float *__restrict__ out, unsigned tokens, float *__restrict__ peer) {
@@ -211,12 +235,7 @@ __global__ __launch_bounds__(256, 2) void dense_q8_scalar_peer_f32(
     const unsigned token = blockIdx.y * T;
     float acc[T]{};
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && defined(__OPTIMIZE__)
-    if constexpr (Scheduled)
-        q8_gfx906(w, x, xs, row, token, tokens, acc);
-    else
-#endif
-        q8_scalar_hip(w, x, xs, row, token, tokens, acc);
+    q8_scalar_hip(w, x, xs, row, token, tokens, acc);
 
 #pragma unroll
     for (int j = 0; j < T; j++) {

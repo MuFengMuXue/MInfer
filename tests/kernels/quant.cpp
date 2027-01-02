@@ -259,39 +259,43 @@ void check_gdn_dot2(unsigned n) {
     std::cout << "GDN tokens=" << n << " max_abs_error=" << max_error << "\n";
 }
 
-// Compare the scalar projection path with the regular IQ4_NL kernel for
-// local and BF16 peer shapes, including the mixed GDN projection widths.
-void check_iq4_scalar_prefill(unsigned rows, unsigned k, unsigned tokens, bool peer) {
+// Compare local and peer outputs byte-for-byte against the regular IQ4_NL kernel.
+enum class PeerOutput { none, bf16, fp32 };
+
+void check_iq4_scalar_prefill(unsigned rows, unsigned k, unsigned tokens, PeerOutput mode) {
     Sample s(Type::iq4, rows, k, tokens, RowPolicy::automatic);
     const size_t cells = size_t(tokens) * rows;
     const size_t bytes = size_t(rows) * k * 34 / 32;
     Buffer<char> data(s.packed.size()), scratch(bytes);
     Buffer<float> input(s.x.size()), scales(s.scales.size()), output(cells);
     Buffer<int8_t> values(s.x.size());
-    Buffer<uint16_t> peer_out(peer ? cells : 1);
+    const bool peer = mode != PeerOutput::none;
+    const bool bf16 = mode == PeerOutput::bf16;
+    const size_t peer_bytes = cells * (bf16 ? sizeof(uint16_t) : sizeof(float));
+    Buffer<char> peer_out(peer ? peer_bytes : 1);
     data.upload(s.packed);
     input.upload(s.x);
     const Binding w{s.l, data.ptr, data.ptr + s.l.scale_offset};
     const Activations x{values.ptr, scales.ptr};
     check(quantize_repacked(input.ptr, x, tokens, k, nullptr));
     std::vector<float> reference;
-    std::vector<uint16_t> reference_peer;
-    auto project = [&](size_t capacity, std::vector<float> &out, std::vector<uint16_t> &pb) {
+    std::vector<char> reference_peer;
+    auto project = [&](size_t capacity, std::vector<float> &out, std::vector<char> &pb) {
         check(hipMemset(output.ptr, 0xff, cells * sizeof(float)));
         if (peer)
-            check(hipMemset(peer_out.ptr, 0xff, cells * sizeof(uint16_t)));
+            check(hipMemset(peer_out.ptr, 0xff, peer_bytes));
         check(matmul_repacked(
             w, x, output.ptr, tokens, nullptr,
-            peer ? reinterpret_cast<float *>(peer_out.ptr) : nullptr, peer,
+            peer ? reinterpret_cast<float *>(peer_out.ptr) : nullptr, bf16,
             {scratch.ptr, capacity}));
         out = output.read(cells);
         if (peer)
-            pb = peer_out.read(cells);
+            pb = peer_out.read(peer_bytes);
     };
     project(0, reference, reference_peer);
     s.verify(reference);
     std::vector<float> actual;
-    std::vector<uint16_t> actual_peer;
+    std::vector<char> actual_peer;
     project(bytes, actual, actual_peer);
     if (std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)))
         throw std::runtime_error("IQ4 scalar projection mismatch for " + std::to_string(rows) +
@@ -302,13 +306,18 @@ void check_iq4_scalar_prefill(unsigned rows, unsigned k, unsigned tokens, bool p
 }
 
 void check_iq4_prefill() {
-    for (auto [rows, k, peer] : {std::tuple{8704u, 5120u, false},
-                                 std::tuple{5120u, 8704u, true},
-                                 std::tuple{8192u, 5120u, false},
-                                 std::tuple{6144u, 5120u, false},
-                                 std::tuple{512u, 5120u, false},
-                                 std::tuple{5120u, 3072u, true}})
-        check_iq4_scalar_prefill(rows, k, 512, peer);
+    using enum PeerOutput;
+    for (auto [rows, k, mode] : {std::tuple{8704u, 5120u, none},
+                                 std::tuple{5120u, 8704u, bf16},
+                                 std::tuple{8192u, 5120u, none},
+                                 std::tuple{6144u, 5120u, none},
+                                 std::tuple{512u, 5120u, none},
+                                 std::tuple{5120u, 3072u, bf16},
+                                 std::tuple{9984u, 6656u, none},
+                                 std::tuple{6656u, 9984u, fp32},
+                                 std::tuple{2048u, 6656u, none},
+                                 std::tuple{6656u, 2048u, fp32}})
+        check_iq4_scalar_prefill(rows, k, 512, mode);
 }
 
 // Compare complete projections against the regular LDS kernel, including

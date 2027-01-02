@@ -143,39 +143,11 @@ hipError_t apply(Shape s, Weights w, State state, const float *qkvz, const float
                 if constexpr (N == 8) {
                     const unsigned cols = scan.colthread_columns;
                     const unsigned ct_blocks = s.values * width / cols;
-                    if (cols == 16 && tokens % 8 == 0) {
-                        static const ScanAsm mode = [] {
-                            const char *enable = std::getenv("MINFER_GDN_SCAN_ASM");
-                            if (enable && std::string_view(enable) == "0")
-                                return ScanAsm::disabled;
-                            const char *fma = std::getenv("MINFER_GDN_SCAN_FMA");
-                            return fma && std::string_view(fma) == "1"
-                                ? ScanAsm::serial_fma : ScanAsm::pairwise;
-                        }();
-                        auto full = [&]<ScanAsm Mode, unsigned Values>() {
-                            scan_columns_ct<N, 16, 16, true, Mode, Values>
-                                <<<ct_blocks, 16 * 16, 0, stream>>>(
-                                    s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
-                                    s.channels());
-                        };
-                        // Both assembly modes use 32-bit byte offsets from the conv base.
-                        const bool ok = mode != ScanAsm::disabled && s.keys == 8 &&
-                            (s.values == 16 || s.values == 24) &&
-                            tokens <= (uint64_t{1} << 32) / (uint64_t(s.channels()) * sizeof(float));
-                        if (!ok)
-                            full.template operator()<ScanAsm::disabled, 16>();
-                        else if (s.values == 16) {
-                            if (mode == ScanAsm::serial_fma)
-                                full.template operator()<ScanAsm::serial_fma, 16>();
-                            else
-                                full.template operator()<ScanAsm::pairwise, 16>();
-                        } else {
-                            if (mode == ScanAsm::serial_fma)
-                                full.template operator()<ScanAsm::serial_fma, 24>();
-                            else
-                                full.template operator()<ScanAsm::pairwise, 24>();
-                        }
-                    } else if (cols == 16)
+                    if (cols == 16 && tokens % 8 == 0)
+                        scan_columns_ct<N, 16, 16, true><<<ct_blocks, 16 * 16, 0, stream>>>(
+                            s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
+                            s.channels());
+                    else if (cols == 16)
                         scan_columns_ct<N, 16, 16><<<ct_blocks, 16 * 16, 0, stream>>>(
                             s, state.matrix, scan.scratch, gates, out.conv, out.core, tokens,
                             s.channels());

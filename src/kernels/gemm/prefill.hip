@@ -286,7 +286,9 @@ void launch_repacked(const Binding &w, const Activations &x, float *out, float *
 // cache slices so that both 8704 and 5120 rows are covered exactly.
 // IQ4_NL GDN/GQA projections reuse the same prefill path and scratch space.
 unsigned scalar_ffn_row_blocks(const QuantLayout &l, unsigned max_tokens) {
-    if ((l.rows == 6144 && l.k == 4096) || (l.rows == 4096 && l.k == 6144))
+    if (l.rows == 4096 && l.k == 6144)
+        return 4;
+    if (l.rows == 6144 && l.k == 4096)
         return repacked::local_q8_row_blocks;
     if (max_tokens >= 512 &&
         ((l.rows == 8704 && l.k == 5120) || (l.rows == 5120 && l.k == 8704) ||
@@ -354,13 +356,13 @@ hipError_t launch_scalar_ffn(const Binding &w, Activations x, float *out, unsign
     const unsigned row_blocks = scalar_ffn_row_blocks(l, tokens);
     const dim3 grid(row_blocks, tokens / 32, rows / (256 * row_blocks));
     if (peer_f32)
-        repacked::dense_q8_scalar_peer_f32<true><<<grid, 256, 0, stream>>>(
+        repacked::dense_q8_scalar_peer_f32<<<grid, 256, 0, stream>>>(
             packed, x.values, x.scales, out, tokens, peer_f32);
     else if (peer)
-        repacked::dense_q8_scalar_peer<true><<<grid, 256, 0, stream>>>(
+        repacked::dense_q8_scalar_peer<<<grid, 256, 0, stream>>>(
             packed, x.values, x.scales, out, tokens, peer);
     else
-        repacked::dense_q8_scalar<true><<<grid, 256, 0, stream>>>(
+        repacked::dense_q8_scalar<><<<grid, 256, 0, stream>>>(
             packed, x.values, x.scales, out, tokens);
     return hipGetLastError();
 }
@@ -520,7 +522,7 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
         return status;
 
     // On gfx906 only large, full tiles amortize the temporary weight transpose.
-    // Restrict the path to measured local and BF16 peer shapes.
+    // Restrict the path to measured local and peer shapes.
     const auto &l = w.layout;
     const auto scalar_bytes = scalar_ffn_workspace(w, tokens);
     if (scalar_bytes && tokens >= 32 && tokens <= 4096 &&
@@ -539,10 +541,7 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
         reinterpret_cast<uintptr_t>(workspace.data()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(x.values) % 64 == 0 &&
         reinterpret_cast<uintptr_t>(x.scales) % 8 == 0 && !std::getenv("MINFER_Q8_PREFILL_ROWS")) {
-        // Disabling the schedule restores the previous dispatch for both sizes.
-        const char *env = std::getenv("MINFER_Q8_PREFILL_ASM");
-        const bool scheduled = !env || std::string_view(env) != "0";
-        if ((!scheduled && (mirror || tokens == 2048)) || (mirror && peer_stripe_enabled()))
+        if (mirror && peer_stripe_enabled())
             return dispatch_repacked(w, x, out, tokens, stream, peer, peer_bf16);
         const unsigned rows = l.rows, blocks = l.k / 32;
         auto *payload = workspace.data();
@@ -555,19 +554,16 @@ hipError_t matmul_repacked(const Binding &w, Activations x, float *out, unsigned
             return error;
         const repacked::WRow packed{payload, scales, rows, blocks, 0};
         if (mirror) {
-            repacked::dense_q8_scalar<true, true><<<dim3(16, tokens / 32), 128, 0, stream>>>(
+            repacked::dense_q8_scalar<true><<<dim3(16, tokens / 32), 128, 0, stream>>>(
                 packed, x.values, x.scales, out, tokens, reinterpret_cast<uint16_t *>(peer));
             return hipGetLastError();
         }
         const dim3 grid(repacked::local_q8_row_blocks, tokens / 32, rows / 2048);
-        if (scheduled && rows == 6144 && tokens == 4096)
-            repacked::dense_q8_scalar<true, false, true><<<grid, 256, 0, stream>>>(
-                packed, x.values, x.scales, out, tokens);
-        else if (scheduled)
-            repacked::dense_q8_scalar<true><<<grid, 256, 0, stream>>>(
+        if (rows == 6144 && tokens == 4096)
+            repacked::dense_q8_scalar<false, true><<<grid, 256, 0, stream>>>(
                 packed, x.values, x.scales, out, tokens);
         else
-            repacked::dense_q8_scalar<false><<<grid, 256, 0, stream>>>(
+            repacked::dense_q8_scalar<><<<grid, 256, 0, stream>>>(
                 packed, x.values, x.scales, out, tokens);
         return hipGetLastError();
     }

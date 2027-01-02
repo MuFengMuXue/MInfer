@@ -102,13 +102,10 @@ void grouped_gemm(Matrix w, Activations x, float *output, Routing g) {
                 // before adding its partner to avoid contracting into FMA.
                 const float dot = dot32(values[r], input);
                 const float factor = scale[r] * xs;
-                if constexpr (Fold) {
-                    float product;
-                    asm("v_mul_f32 %0, %1, %2" : "=v"(product) : "v"(dot), "v"(factor));
-                    acc[r][c] += product;
-                } else {
+                if constexpr (Fold)
+                    acc[r][c] += __builtin_canonicalizef(dot * factor);
+                else
                     acc[r][c] += dot * factor;
-                }
             }
             // Limit live LDS reads to two columns on gfx906.
             if constexpr (staged)
